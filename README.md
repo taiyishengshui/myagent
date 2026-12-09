@@ -8,9 +8,9 @@
 ```
 myagent/
 ├── ex_1.py            # 最小可跑示例：第三方渠道 + 同步运行
-├── ex_2.py            # 本地 MCP 服务 + Tavily 检索（票房查询）
+├── ex_2.py            # 只连本地检索服务（票房查询）
 ├── ag8.py             # 直连远程 Tavily MCP 网关（Streamable HTTP）
-├── tavily_server.py   # 自建 MCP 服务：把 Tavily 封装成本地 stdio 服务
+├── web_search_server.py  # 统一检索服务：主通道 + Exa 备用，代码级自动 fallback
 ├── get_config.py      # 公共模块：按前缀读整组环境变量
 ├── trace_log.py       # 公共模块：模型请求 / 工具调用全链路日志
 ├── .env               # 真实配置（已在 .gitignore，禁止提交）
@@ -53,10 +53,15 @@ LLM_API_KEY=...
 LLM_BASE_URL=...
 LLM_MODEL=...
 
-# 检索网关（当前用这套；代码里 ENV_PREFIX = "SEARCH"）
+# 检索网关（当前用这套；代码里 PRIMARY_ENV_PREFIX = "SEARCH"）
 SEARCH_TOKEN=...
 SEARCH_BASE_URL=...          # 写成 .../tavily 或 .../tavily/search 都行，代码会归一化
 SEARCH_MCP_URL=...
+
+# 备用检索：Exa 官方 REST（ex_2.py 的 exa_search 工具用）
+EXA_TOKEN=...                # 有 key 后不再受免费额度限制
+EXA_BASE_URL=...             # 可写 .../search 或只到主机，代码会归一化
+EXA_MCP_URL=...              # 托管 MCP 地址，当前代码未使用，留作备用
 
 # 另一个渠道（当前脚本未使用，留着备用）
 YD_API_KEY=...
@@ -65,7 +70,7 @@ YD_MODEL=...
 ```
 
 `.env` 里还并存一套 `TAVILY_*`，与 `SEARCH_*` 是两个不同网关、两端都能通；
-把 `tavily_server.py` 里的 `ENV_PREFIX` 改成 `"TAVILY"` 即可切过去。
+把 `web_search_server.py` 里的 `PRIMARY_ENV_PREFIX` 改成 `"TAVILY"` 即可切过去。
 
 > `.env.example` 里还是旧的 `AGENT_*` 前缀，与实际不一致，以本节为准。
 
@@ -130,60 +135,68 @@ python ex_1.py
 第三方渠道 + 同步运行的最短链路：读配置 → 挂日志 → client → model → Agent →
 `Runner.run_sync` → 取 `final_output`。文件内每步都有中文注释，适合当模板改。
 
-### ex_2.py —— 本地 MCP 服务 + Tavily 检索
+### ex_2.py —— 只连一个检索服务
 
 ```bash
 python ex_2.py
 ```
 
-拉起 `tavily_server.py` 作为子进程（stdio），agent 只连这个本地服务：
+拉起 `web_search_server.py` 作为子进程（stdio），本文件不持有任何检索配置：
 
 ```python
-async with MCPServerStdio(
-    name="tavily",
-    params={
-        "command": sys.executable,
-        "args": [str(HERE / "tavily_server.py")],
-        "cwd": str(HERE),
-    },
-    cache_tools_list=True,
-    client_session_timeout_seconds=60,
-) as server:
-    ...
+async with MCPServerStdio(name="web-search", params={...}) as web:
+    agent = Agent(..., tools=[get_current_time], mcp_servers=[web])
 ```
+
+主备两条通道都在服务端，**主通道失败由服务端自动切 Exa**，模型不需要判断：
+
+| 通道 | 工具 | 触发条件 |
+|---|---|---|
+| 主通道 | `web_search(query, preset)` 内部优先走 SEARCH 网关 | 默认 |
+| 备用 | 同上，服务端内部切 Exa REST（`via: "exa"`） | 主通道 `network`/`http`/`bad_json` 失败，或返回 0 条 |
+| 显式备用 | `exa_search(query, num_results)` | 想刻意换一路语义检索时 |
 
 搜索参数固定在服务端，模型只能传 `query` 和 `preset`。
-指令里只保留三条硬约束：数字必须有正文原文出处、禁止引用镜像站与社媒、
+指令里保留三条硬约束：数字必须有正文原文出处、禁止引用镜像站与社媒、
 末尾必须列原样出现过的来源 URL。另有空输出自动重试一次。
 
-### tavily_server.py —— 自建 MCP 服务
+Exa 为什么用 REST 而不是托管 MCP：MCP 返回整页全文无法截断（2 条结果就 137KB），
+额度耗尽时不报错而是长时间挂住，也拿不到 `costDollars`。
+REST 侧用 `contents.text.maxCharacters=800` 在服务端截断（实测 137KB → 4KB），
+返回体带 `costDollars.total`（计费行显示成 `credits=0.007 USD`）、`requestId`，
+失败时按 `stage`（config/network/http/bad_json）返回结构化 JSON 而不是抛异常。
+
+### web_search_server.py —— 统一检索服务
 
 ```bash
-python tavily_server.py                                  # stdio（默认，由 agent 拉起）
-$env:TAVILY_MCP_TRANSPORT="http"; python tavily_server.py  # 常驻 streamable-http
+python web_search_server.py                                  # stdio（默认，由 agent 拉起）
+$env:WEB_SEARCH_MCP_TRANSPORT="http"; python web_search_server.py  # 常驻 streamable-http
 ```
 
-常驻模式默认监听 `http://127.0.0.1:8077/mcp`，可用 `TAVILY_MCP_HOST` /
-`TAVILY_MCP_PORT` 覆盖；对端换成 `MCPServerStreamableHttp(params={"url": ...})` 接入。
+常驻模式默认监听 `http://127.0.0.1:8077/mcp`，可用 `WEB_SEARCH_MCP_HOST` /
+`WEB_SEARCH_MCP_PORT` 覆盖（旧的 `TAVILY_MCP_*` 名字仍兼容）；
+对端换成 `MCPServerStreamableHttp(params={"url": ...})` 接入。
 
-只暴露一个工具：
+暴露两个工具：
 
 ```python
-web_search(query: str, preset: str = "general")
+web_search(query: str, preset: str = "general")   # 主通道，失败自动切 Exa
+exa_search(query: str, num_results: int = 5)      # 显式走备用通道
 #   general     → 通用网页搜索
 #   box_office  → 票房/排片专用：锁定猫眼、电影界、艺恩等源，并开 include_raw_content
 ```
 
 服务端固定参数：`topic=general`（物理禁止 news）、`search_depth=basic`、
 `include_answer=basic`、`max_results=5`、`chunks_per_source=1`。
-另外做三件事：正文截断（general 1200 / box_office 1800 字符）、
-返回体保留 `response_time` 与 `usage.credits` 供计费行解析、
-失败时返回结构化错误 JSON（`{ok:false, stage, detail, status}`）而不是直接抛异常
+另外做四件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
+主通道失败自动切 Exa（`ENABLE_FALLBACK` 可关）、返回体保留 `response_time`
+与 `usage.credits` 供计费行解析、失败时返回结构化错误 JSON
+（`{ok:false, stage, detail, status}`）而不是直接抛异常
 ——SDK 会把工具异常吞成一句 `Error executing tool web_search`，且 stdio 子进程的
 stderr 不会进日志，只有把原因放进返回值，模型和日志才看得到。
 
 > `BASE_URL` 别手工拼 `/search`：`.env` 里那份通常已经带上，再拼一次会变成
-> `/search/search`，网关回 `404 no such endpoint`。`_cfg()` 已做归一化。
+> `/search/search`，网关回 `404 no such endpoint`。`_endpoint()` 已做归一化。
 
 ### ag8.py —— 直连远程 MCP 网关
 
@@ -232,5 +245,11 @@ grep '模型返回(output): null' log/agent_2026-12-09.log
 | `run_context and agent are required for dynamic tool filtering` | `tool_filter` 传了 list，改成 `{"allowed_tool_names": [...]}` |
 | `ModuleNotFoundError: mcp.server.fastmcp` | mcp 2.x 已改名，用 `from mcp.server import MCPServer` |
 | `An error occurred while running the tool.` / `Error executing tool web_search`（无细节） | SDK 吞掉了原始异常，且 stdio 子进程 stderr 不进日志；改成在工具内部 catch 并**返回**结构化错误 JSON |
-| `404 {"message":"no such endpoint"}` | `BASE_URL` 已含 `/search` 却又拼了一次，变成 `/search/search`；交给 `_cfg()` 归一化 |
+| `404 {"message":"no such endpoint"}` | `BASE_URL` 已含 `/search` 却又拼了一次，变成 `/search/search`；交给 `_endpoint()` 归一化 |
+| 返回 `{"stage":"both_failed"}` | 主通道和 Exa 都挂了；看里面的 `primary` / `exa` 两个子字段定位是哪边、什么状态码 |
+| 返回里带 `primary_error` 但 `ok:true` | 主通道失败，这份结果来自 Exa；来源不受域名白名单约束，数字要更严格核对 |
+| Exa 首次搜索卡住不返回 / 429 | 免 key 的免费额度用完；在 `.env` 填 `EXA_TOKEN`（`exa_search` 会自动带 `x-api-key`） |
+| `402 X402_PAYMENT_REQUIRED`（`api.exa.ai`） | 没带 `x-api-key` 或 key 无效；带 key 后实测返回 200 |
+| Exa 返回 `{"stage":"http","status":401}` | `EXA_TOKEN` 填错或过期，去 dashboard.exa.ai/api-keys 换一个 |
+| Exa 返回体积过大撑爆 context | 忘了 `contents.text.maxCharacters`；服务端截断后 3 条约 4KB |
 | `All URLs failed validation` | `urls` 被模型传成了字符串化数组；在工具里强制转成 `list` |

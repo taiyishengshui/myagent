@@ -1,23 +1,22 @@
 # -*- coding: utf-8 -*-
-"""ex_2.py —— 通过本地 MCP 服务调用 Tavily 的「票房查询」示例。
+"""ex_2.py —— 只连一个本地检索服务（web_search_server.py）。
 
 跑法：
     cd D:/code/agents/myagent
     python ex_2.py
 
-与上一版的区别
-    以前：脚本直连远程 Tavily 网关（MCPServerStreamableHttp），搜索参数写在
-          instructions 里靠模型自觉遵守。
-    现在：脚本拉起本地 MCP 服务 tavily_server.py（MCPServerStdio），参数在服务端
-          代码里写死，模型只能传 query + preset，没有填错的空间。
+    ┌───────────┐  stdio(JSON-RPC)  ┌────────────────────┐  HTTPS  ┌──────────────┐
+    │  ex_2.py  │ ────────────────► │ web_search_server  │ ──────► │ 主通道 SEARCH │
+    │  Agent    │                   │  参数锁定 / 截断     │         └──────────────┘
+    │           │                   │  主通道失败自动切 ───┼──HTTPS─► Exa api.exa.ai
+    └───────────┘                   └────────────────────┘         └──────────────┘
 
-    ┌───────────┐   stdio    ┌────────────────┐   HTTPS   ┌──────────┐
-    │ ex_2.py   │ ─────────► │ tavily_server  │ ────────► │  Tavily  │
-    │  Agent    │  JSON-RPC  │ search 参数锁定 │  Bearer   │  网关    │
-    └───────────┘            └────────────────┘           └──────────┘
+主备两条检索通道都在服务端，本文件不再持有任何检索配置：
+换了脚本、换了模型，都只需要连这个服务，备用通道照样在。
+主通道失败时服务端会自动切 Exa，返回体 via 字段标明结果来自哪条通道。
 
-    想改成常驻 HTTP 服务：给 tavily_server.py 设 TAVILY_MCP_TRANSPORT=http 单独起，
-    本文件把 MCPServerStdio 换成 MCPServerStreamableHttp(params={"url": ".../mcp"}) 即可。
+    想改成常驻 HTTP 服务：给 web_search_server.py 设 WEB_SEARCH_MCP_TRANSPORT=http
+    单独起，本文件把 MCPServerStdio 换成 MCPServerStreamableHttp(params={"url": ".../mcp"})。
 """
 import asyncio
 import sys
@@ -34,8 +33,10 @@ from trace_log import enable_trace_log
 enable_trace_log()
 
 HERE = Path(__file__).parent
+
 qd1 = load_provider("OOIOO")
-print("TAVILY 配置项:", list(load_provider("TAVILY").values))     # 只打印键名，不打印值
+print("SEARCH 配置项:", list(load_provider("SEARCH").values))     # 只打印键名，不打印值
+print("EXA 配置项:", list(load_provider("EXA").values))
 
 client = AsyncOpenAI(api_key=qd1.api_key, base_url=qd1.base_url)
 model = OpenAIChatCompletionsModel(model=qd1.model, openai_client=client)
@@ -49,6 +50,8 @@ INSTRUCTIONS = (
     "（服务端已锁定猫眼、电影界、艺恩等权威源，并开启原始正文）；\n"
     "- 其它问题用默认值 \"general\"。\n"
     "搜索参数由服务端固定，你无法也不需要指定 topic、域名、条数。\n"
+    "主通道失败或返回空结果时，服务端会自动改用备用通道，你不用自己切换；"
+    "但要看懂返回体的 via 字段：\"primary\" 表示走主通道，\"exa\" 表示走了备用。\n"
     "\n"
     "【三条硬约束】\n"
     "A. 票房、排片、累计票房等任何数字，必须能在 results 的 content 里找到原文；"
@@ -61,9 +64,11 @@ INSTRUCTIONS = (
     "没有来源就不许给结论。\n"
     "\n"
     "【工具失败时】\n"
-    "web_search 返回 {\"ok\": false, \"stage\": ..., \"detail\": ...} 表示调用失败，"
-    "把 stage 与 detail 原样告诉用户（例如 http 404、network timeout），"
-    "最多换一次关键词重试；仍然失败就停止，禁止编造数据填补。"
+    "返回 {\"ok\": false, \"stage\": ..., \"detail\": ...} 表示两条通道都失败，"
+    "把 stage 与 detail 原样告诉用户（例如 both_failed、http 401、network timeout），"
+    "最多换一次关键词重试；仍然失败就停止，禁止编造数据填补。\n"
+    "返回里带 primary_error 时，说明主通道挂了、这份结果来自备用通道，"
+    "来源不受域名白名单约束，数字更要逐条回正文核对。"
 )
 
 
@@ -100,16 +105,16 @@ async def main():
     # 用 sys.executable 而非硬编码路径：父进程跑在哪个解释器，子进程就用同一个，
     # 否则子进程可能找不到 mcp / httpx2 依赖。
     async with MCPServerStdio(
-        name="tavily",
+        name="web-search",
         params={
             "command": sys.executable,
-            "args": [str(HERE / "tavily_server.py")],
+            "args": [str(HERE / "web_search_server.py")],
             "cwd": str(HERE),                   # 让子进程能找到同目录的 .env 与 get_config
         },
         cache_tools_list=True,
-        client_session_timeout_seconds=60,      # 默认 5s，搜索偶尔超过 5s 会误超时
-    ) as web_search:
-        print("MCP 工具清单:", [t.name for t in await web_search.list_tools()])
+        client_session_timeout_seconds=90,      # 主通道 40s + 备用 40s，留足余量
+    ) as web:
+        print("检索工具:", [t.name for t in await web.list_tools()])
 
         my_agent = Agent(
             name="MyAgent",
@@ -117,7 +122,7 @@ async def main():
             instructions=INSTRUCTIONS,
             # query_db 与影视数据无关（3 轮全「未找到」），本场景不挂；需要时加回列表即可
             tools=[get_current_time],
-            mcp_servers=[web_search],
+            mcp_servers=[web],
         )
 
         # MCP 必须在已连接的 async 上下文里跑，不能用 Runner.run_sync
