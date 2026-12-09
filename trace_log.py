@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 公共日志打印模块：把 SDK 每次「模型请求」和「工具调用」的入参/出参打到控制台，
-并可同时存盘到日志文件（默认 agent.log），便于事后直接读文件、不用复制终端输出。
+并可同时存盘（默认 log/agent_YYYY-MM-DD.log，每天一个文件），便于事后直接读文件。
 
 用法（脚本里一行开启，通常放 import 之后、agent 运行之前）：
 
@@ -10,9 +10,9 @@
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # 找到根目录的本模块
     from trace_log import enable_trace_log
 
-    enable_trace_log()                       # 挂载打印器：既打印，也写 agent.log
-    enable_trace_log(log_path=None)          # 只打印、不存盘
-    enable_trace_log(log_path="my.log")      # 打印 + 写入指定文件
+    enable_trace_log()                       # 挂载打印器：打印 + 写 log/agent_当天日期.log（每天一个文件）
+    enable_trace_log(to_file=False)          # 只打印、不存盘
+    enable_trace_log(log_path="log/my.log")  # 打印 + 写入指定文件（相对运行工作目录）
 
 ⚠️ 重要：本模块必须在「任何 import agents 之前」被 import 才能让脱敏开关生效。
 原因见源码：agents/_debug.py 在模块加载时就执行
@@ -23,11 +23,13 @@
     from get_config import load_provider     # ← 再 import agents 相关的其他模块
     from agents import Runner ...
 
-📁 存盘：默认写 agent.log 到「运行脚本时的工作目录」。想放别处就传绝对路径，
-   或先 cd 到目标目录再跑。文件以追加模式(a)打开，多次运行不覆盖、累积记录。
+📁 存盘：默认写 log/agent_YYYY-MM-DD.log（按运行当天日期，每天一个文件），
+   相对「运行脚本时的工作目录」；log/ 目录不存在会自动创建。想放别处传 log_path 绝对路径，
+   或先 cd 到目标目录再跑。文件以追加模式(a)打开，同一天多次运行不覆盖、累积记录。
 
 🔒 安全：本模块会原样记录模型输入/输出与工具参数，里面可能是明文 API key 或敏感数据。
-    日志文件仅限本地调试，已加入 .gitignore 禁止上传；上线前关闭（log_path=None 且不挂打印器）。
+    日志文件仅限本地调试，已加入 .gitignore（整个 log/ 目录与 *.log 都忽略）禁止上传；
+    上线前关闭：enable_trace_log(to_file=False) 或干脆不调用本模块。
 """
 import os
 
@@ -38,6 +40,8 @@ os.environ["OPENAI_AGENTS_DONT_LOG_MODEL_DATA"] = "0"
 os.environ["OPENAI_AGENTS_DONT_LOG_TOOL_DATA"] = "0"
 
 import json
+from datetime import date
+from pathlib import Path
 
 from agents import TracingProcessor, set_trace_processors
 
@@ -96,6 +100,16 @@ class PrintProcessor(TracingProcessor):
             self._fp.flush()
 
 
-def enable_trace_log(log_path="agent.log"):
-    """挂载打印器。默认打印 + 写 agent.log；传 None 则只打印不存盘。"""
-    set_trace_processors([PrintProcessor(log_path)])
+def enable_trace_log(log_path=None, to_file=True):
+    """挂载打印器。默认打印 + 写 log/agent_YYYY-MM-DD.log（每天一个文件）。
+
+    log_path: 指定日志文件路径（相对运行工作目录）；默认 None 表示用 log/agent_当天日期.log。
+    to_file:  False 则只打印不存盘。
+    """
+    path = None
+    if to_file:
+        if log_path is None:
+            log_path = str(Path("log") / f"agent_{date.today():%Y-%m-%d}.log")
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)   # 目录不存在自动建
+        path = log_path
+    set_trace_processors([PrintProcessor(path)])
