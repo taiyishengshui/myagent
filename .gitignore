@@ -1,0 +1,12 @@
+# ===== 密钥文件，禁止上传 =====
+.env
+
+# ===== Python 运行产物 =====
+__pycache__/
+*.py[cod]
+
+# ===== IDE / 系统文件 =====
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
