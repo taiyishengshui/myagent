@@ -1,74 +1,62 @@
 # -*- coding: utf-8 -*-
-"""ex_2.py —— Tavily 网关 + 本地工具的「票房查询」示例。
+"""ex_2.py —— 通过本地 MCP 服务调用 Tavily 的「票房查询」示例。
 
 跑法：
     cd D:/code/agents/myagent
     python ex_2.py
 
-本次改动（对照 17:47 那轮日志复盘）：
-1) 搜索参数在 instructions 里写死：不传 topic（禁 news 软文源）、必开 include_answer、
-   票房类限定权威域名；—— 上轮就是 topic="news" 搜回一堆镜像软文 + facebook 帖，
-   模型因此编出了「复联4 累计44亿」这类查无出处的数字。
-2) 三条硬约束：数字必须有工具正文原文 / 禁 oid·cyou·镜像·社媒 / 必须列来源链接。
-3) 工具面收窄到 tavily_search 一个：crawl、map、research、extract 全摘（贵且易踩坑），
-   query_db 与影视数据无关也不再挂载（函数保留，需要时加回 tools=[...]）。
-4) final_output 为空自动重跑一次 —— 上游偶发返回 null，不能静默收尾。
+与上一版的区别
+    以前：脚本直连远程 Tavily 网关（MCPServerStreamableHttp），搜索参数写在
+          instructions 里靠模型自觉遵守。
+    现在：脚本拉起本地 MCP 服务 tavily_server.py（MCPServerStdio），参数在服务端
+          代码里写死，模型只能传 query + preset，没有填错的空间。
+
+    ┌───────────┐   stdio    ┌────────────────┐   HTTPS   ┌──────────┐
+    │ ex_2.py   │ ─────────► │ tavily_server  │ ────────► │  Tavily  │
+    │  Agent    │  JSON-RPC  │ search 参数锁定 │  Bearer   │  网关    │
+    └───────────┘            └────────────────┘           └──────────┘
+
+    想改成常驻 HTTP 服务：给 tavily_server.py 设 TAVILY_MCP_TRANSPORT=http 单独起，
+    本文件把 MCPServerStdio 换成 MCPServerStreamableHttp(params={"url": ".../mcp"}) 即可。
 """
+import asyncio
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from agents import (Agent, AsyncOpenAI, OpenAIChatCompletionsModel, Runner,
+                    function_tool)
+from agents.mcp import MCPServerStdio
+
 from get_config import load_provider
 from trace_log import enable_trace_log
-from datetime import datetime
-import asyncio
-
-from agents import (OpenAIChatCompletionsModel, Agent, Runner,
-                    AsyncOpenAI, function_tool)
-from agents.mcp import MCPServerStreamableHttp
 
 enable_trace_log()
 
+HERE = Path(__file__).parent
 qd1 = load_provider("OOIOO")
-tr = load_provider("TAVILY")
-print("TAVILY 配置项:", list(tr.values))     # 只打印键名，不打印值
+print("TAVILY 配置项:", list(load_provider("TAVILY").values))     # 只打印键名，不打印值
 
 client = AsyncOpenAI(api_key=qd1.api_key, base_url=qd1.base_url)
 model = OpenAIChatCompletionsModel(model=qd1.model, openai_client=client)
 
-# 只保留 search；extract 需要时再放开（注意其 urls 是 oneOf[string,array]，
-# 模型容易把数组塞成字符串，会报 All URLs failed validation）。
-# ⚠️ tool_filter 的静态形式必须是 dict：{"allowed_tool_names": [...]} / {"blocked_tool_names": [...]}。
-#    直接传 list 会被当成「动态过滤器（callable）」，在 list_tools() 时报
-#    UserError: run_context and agent are required for dynamic tool filtering。
-TOOL_ALLOW = ["tavily_search"]
-TOOL_FILTER = {"allowed_tool_names": TOOL_ALLOW}
-
-# 票房类查询的权威源：猫眼（含移动端/分账页）、电影界、艺恩、票房榜聚合站
-BOX_OFFICE_DOMAINS = [
-    "maoyan.com",
-    "piaofang.maoyan.com",
-    "dianyingjie.com.cn",
-    "endata.com.cn",
-    "58921.com",
-]
-
 INSTRUCTIONS = (
     "你是个幽默的智能机器人，但涉及数据必须严谨。\n"
     "\n"
-    "【搜索参数约定】调用 tavily_search 时逐条遵守：\n"
-    "1) 不要传 topic（或只传 \"general\"）；禁止 topic=\"news\"——新闻源多为自媒体软文与镜像站；\n"
-    "2) 必须传 include_answer=\"basic\"，让网关先给一段提炼答案；\n"
-    "3) 票房/排片/累计票房类查询，必须传 "
-    f"include_domains={BOX_OFFICE_DOMAINS}；\n"
-    "4) max_results 取 5，chunks_per_source 取 1，避免正文过长撑爆上下文；\n"
-    "5) 若返回正文里的数字被网页结构剥离（只剩“万”“亿”字样、没有具体数字），"
-    "用 include_raw_content=\"markdown\" 再搜一次（仅一次）；\n"
-    "6) 搜不到就换关键词再搜一次，最多两次，不要无限重试。\n"
+    "【工具用法】\n"
+    "搜索只用 web_search(query, preset)：\n"
+    "- 票房、排片、累计票房、票房榜 → preset 必须传 \"box_office\""
+    "（服务端已锁定猫眼、电影界、艺恩等权威源，并开启原始正文）；\n"
+    "- 其它问题用默认值 \"general\"。\n"
+    "搜索参数由服务端固定，你无法也不需要指定 topic、域名、条数。\n"
     "\n"
     "【三条硬约束】\n"
-    "A. 票房、排片、累计票房等任何数字，必须能在工具返回的正文里找到原文；"
-    "include_answer 里给出的金额同样要回正文核对，正文没有就不许写，"
+    "A. 票房、排片、累计票房等任何数字，必须能在 results 的 content 里找到原文；"
+    "answer 字段里的金额同样要回正文核对，正文没有就不许写，"
     "找不到就直说“没查到”，禁止用记忆、常识或推算补齐。\n"
     "B. 禁止引用含 oid= / cyou / 镜像域名 / facebook、微博、小红书帖子的结果；"
     "这类页面一律当噪音丢弃。\n"
-    "C. 回答末尾必须有【来源】小节，逐条粘贴工具结果里**原样出现过**的 URL；"
+    "C. 回答末尾必须有【来源】小节，逐条粘贴 results 里**原样出现过**的 url；"
     "禁止自行拼接、猜测或改写域名（例如把 www.maoyan.com 写成 piaofang.maoyan.com）；"
     "没有来源就不许给结论。"
 )
@@ -87,8 +75,7 @@ def query_db(keyword: str) -> str:
 @function_tool
 def get_current_time() -> str:
     """获取当前时间，涉及到昨天，今天，明天，本周的最近时间类需求的需要用到"""
-    now = datetime.now()
-    return now.strftime("%Y-%m-%d %H:%M:%S 星期%a")
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S 星期%a")
 
 
 async def run_with_retry(agent: Agent, prompt: str, retries: int = 1) -> str:
@@ -105,21 +92,19 @@ async def run_with_retry(agent: Agent, prompt: str, retries: int = 1) -> str:
 
 
 async def main():
-    tr_url = tr["TAVILY_MCP_URL"]
-    tr_tk = tr["TAVILY_TOKEN"]
-
-    # params 必须是 dict：url + headers 都放这里；该类没有顶层 url=/headers= 参数
-    async with MCPServerStreamableHttp(
-        name="Tavily",
+    # 用 sys.executable 而非硬编码路径：父进程跑在哪个解释器，子进程就用同一个，
+    # 否则子进程可能找不到 mcp / httpx2 依赖。
+    async with MCPServerStdio(
+        name="tavily",
         params={
-            "url": tr_url,
-            "headers": {"Authorization": f"Bearer {tr_tk}"},
+            "command": sys.executable,
+            "args": [str(HERE / "tavily_server.py")],
+            "cwd": str(HERE),                   # 让子进程能找到同目录的 .env 与 get_config
         },
         cache_tools_list=True,
-        tool_filter=TOOL_FILTER,    # 静态白名单（dict），名字取自 list_tools() 实测结果
+        client_session_timeout_seconds=60,      # 默认 5s，搜索偶尔超过 5s 会误超时
     ) as server:
-        tools = await server.list_tools()
-        print("MCP 工具清单:", [t.name for t in tools])
+        print("MCP 工具清单:", [t.name for t in await server.list_tools()])
 
         my_agent = Agent(
             name="MyAgent",
@@ -131,7 +116,7 @@ async def main():
         )
 
         # MCP 必须在已连接的 async 上下文里跑，不能用 Runner.run_sync
-        answer = await run_with_retry(my_agent, "今天经济要闻")
+        answer = await run_with_retry(my_agent, "今天电影票房")
         print("\n===== 最终回答 =====")
         print(answer)
 
