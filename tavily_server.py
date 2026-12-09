@@ -27,7 +27,13 @@
     所以本文件所有日志一律写 stderr，见 _log()。
 
 🔒 安全
-    token 走 load_provider("TAVILY")，不硬编码、不打印值。
+    token 走 load_provider(ENV_PREFIX)，不硬编码、不打印值。
+    当前前缀是 SEARCH（SEARCH_TOKEN / SEARCH_BASE_URL / SEARCH_MCP_URL）。
+
+⚠️ BASE_URL 的写法
+    .env 里可能写成 https://host/tavily/search（已含 /search），也可能写成
+    https://host/tavily（不含）。_cfg() 会归一化，两种都能用——别再手工拼 /search，
+    否则会得到 /search/search 和 404 no such endpoint。
 """
 import json
 import os
@@ -78,6 +84,10 @@ MAX_CONTENT_CHARS = 1200         # general：单条摘要截断，防撑爆 cont
 RAW_CONTENT_CHARS = 1800         # box_office：原始 markdown 多留一点，数字常在页面中段
 HTTP_TIMEOUT = 40.0              # search 常 2~8s，留足余量
 
+# .env 里的变量前缀。当前用 SEARCH_*（SEARCH_TOKEN / SEARCH_BASE_URL / SEARCH_MCP_URL）；
+# 想切回另一套把这里改成 "TAVILY" 即可，两套凭证均可用。
+ENV_PREFIX = "SEARCH"
+
 _server = MCPServer(
     name="tavily",
     instructions="Tavily 联网检索。web_search(query, preset) 即可，搜索参数已由服务端锁定。",
@@ -95,13 +105,38 @@ def _clip(text: str, limit: int = MAX_CONTENT_CHARS) -> str:
 
 
 def _cfg() -> tuple[str, str]:
-    """返回 (base_url, token)；缺配置时抛出明确错误，不静默降级。"""
-    cfg = load_provider("TAVILY")
-    base = (cfg.get("TAVILY_BASE_URL") or "").rstrip("/")
-    token = cfg.get("TAVILY_TOKEN") or ""
+    """返回 (search_endpoint, token)；缺配置时抛出明确错误，不静默降级。
+
+    .env 里的 BASE_URL 有两种写法，两种都得能用：
+        https://host/api/tavily          → 归一化后补 /search
+        https://host/api/tavily/search   → 已经是完整端点，原样使用
+    （踩过：直接 f"{base}/search" 会拼成 /search/search，网关回 404 no such endpoint）
+    """
+    cfg = load_provider(ENV_PREFIX)
+    base = (cfg.get(f"{ENV_PREFIX}_BASE_URL") or "").strip().rstrip("/")
+    token = cfg.get(f"{ENV_PREFIX}_TOKEN") or ""
     if not base or not token:
-        raise RuntimeError(f"TAVILY 配置不全，需 TAVILY_BASE_URL 与 TAVILY_TOKEN（当前 .env: {HERE / '.env'}）")
-    return base, token
+        raise RuntimeError(
+            f"{ENV_PREFIX}_BASE_URL 与 {ENV_PREFIX}_TOKEN 不完整（当前 .env: {HERE / '.env'}）"
+        )
+    endpoint = base if base.endswith("/search") else f"{base}/search"
+    return endpoint, token
+
+
+def _err(stage: str, detail: str, status=None, endpoint=None) -> str:
+    """把失败原因结构化返回给模型。
+
+    不直接 raise 的原因：SDK 会把工具异常统一吞成
+    「Error executing tool web_search」，而 MCPServerStdio 又不转发子进程 stderr，
+    结果就是日志、模型、人三方都看不到真实原因（本次 404 就是这样被藏了三次）。
+    """
+    payload = {"ok": False, "stage": stage, "detail": str(detail)[:500]}
+    if status is not None:
+        payload["status"] = status
+    if endpoint:
+        payload["endpoint"] = endpoint
+    _log(f"ERROR {json.dumps(payload, ensure_ascii=False)}")
+    return json.dumps(payload, ensure_ascii=False, indent=1)
 
 
 @_server.tool()
@@ -114,33 +149,39 @@ async def web_search(query: str, preset: str = "general") -> str:
             已锁定猫眼、电影界、艺恩、票房榜等权威源）。
 
     Returns:
-        JSON 字符串：{query, answer, results:[{title,url,content}], response_time,
-        usage:{credits}}。answer 是网关提炼的结论，必须与 results 里的正文互相
-        印证后才能采信。
+        JSON 字符串。成功：{ok:true, query, answer, results:[{title,url,content}],
+        response_time, usage:{credits}}；失败：{ok:false, stage, detail, status?,
+        endpoint?}。answer 是网关提炼的结论，必须与 results 里的正文互相印证后
+        才能采信。
     """
     if preset not in PRESETS:
-        raise ValueError(f"未知 preset: {preset!r}，可选 {list(PRESETS)}")
+        return _err("preset", f"未知 preset: {preset!r}，可选 {list(PRESETS)}")
+
+    try:
+        endpoint, token = _cfg()
+    except Exception as e:
+        return _err("config", e)
 
     payload = {"query": query, **FIXED_PARAMS, **PRESETS[preset]}
-    base, token = _cfg()
+    _log(f"search preset={preset} endpoint={endpoint} query={query!r}")
 
-    _log(f"search preset={preset} query={query!r}")
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        resp = await client.post(
-            f"{base}/search",
-            headers={"Authorization": f"Bearer {token}"},
-            json=payload,
-        )
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            resp = await client.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+    except Exception as e:                                  # 网络层：超时 / DNS / TLS
+        return _err("network", f"{type(e).__name__}: {e}", endpoint=endpoint)
 
-    # 关键：把 HTTP 错误原文抛出去。SDK 会把工具异常统一吞成
-    # 「An error occurred while running the tool」，日志里就看不出是 429 还是参数错。
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Tavily search HTTP {resp.status_code}: {resp.text[:300]}")
+    if resp.status_code >= 400:                             # HTTP 层：401 / 404 / 429 / 5xx
+        return _err("http", resp.text, status=resp.status_code, endpoint=endpoint)
 
     try:
         data = resp.json()
-    except ValueError as e:
-        raise RuntimeError(f"Tavily search 返回非 JSON：{resp.text[:300]}") from e
+    except ValueError:
+        return _err("bad_json", resp.text, status=resp.status_code, endpoint=endpoint)
 
     results = [
         {
@@ -159,6 +200,7 @@ async def web_search(query: str, preset: str = "general") -> str:
     usage = data.get("usage") or {}
 
     out = {
+        "ok": True,
         "query": data.get("query", query),
         "answer": data.get("answer"),
         "results": results,

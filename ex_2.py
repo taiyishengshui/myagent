@@ -58,7 +58,12 @@ INSTRUCTIONS = (
     "这类页面一律当噪音丢弃。\n"
     "C. 回答末尾必须有【来源】小节，逐条粘贴 results 里**原样出现过**的 url；"
     "禁止自行拼接、猜测或改写域名（例如把 www.maoyan.com 写成 piaofang.maoyan.com）；"
-    "没有来源就不许给结论。"
+    "没有来源就不许给结论。\n"
+    "\n"
+    "【工具失败时】\n"
+    "web_search 返回 {\"ok\": false, \"stage\": ..., \"detail\": ...} 表示调用失败，"
+    "把 stage 与 detail 原样告诉用户（例如 http 404、network timeout），"
+    "最多换一次关键词重试；仍然失败就停止，禁止编造数据填补。"
 )
 
 
@@ -103,8 +108,8 @@ async def main():
         },
         cache_tools_list=True,
         client_session_timeout_seconds=60,      # 默认 5s，搜索偶尔超过 5s 会误超时
-    ) as server:
-        print("MCP 工具清单:", [t.name for t in await server.list_tools()])
+    ) as web_search:
+        print("MCP 工具清单:", [t.name for t in await web_search.list_tools()])
 
         my_agent = Agent(
             name="MyAgent",
@@ -112,7 +117,7 @@ async def main():
             instructions=INSTRUCTIONS,
             # query_db 与影视数据无关（3 轮全「未找到」），本场景不挂；需要时加回列表即可
             tools=[get_current_time],
-            mcp_servers=[server],
+            mcp_servers=[web_search],
         )
 
         # MCP 必须在已连接的 async 上下文里跑，不能用 Runner.run_sync
