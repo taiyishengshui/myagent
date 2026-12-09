@@ -46,6 +46,7 @@ import os
 os.environ["OPENAI_AGENTS_DONT_LOG_MODEL_DATA"] = "0"
 os.environ["OPENAI_AGENTS_DONT_LOG_TOOL_DATA"] = "0"
 
+import ast
 import json
 from datetime import date, datetime
 from pathlib import Path
@@ -53,45 +54,71 @@ from pathlib import Path
 from agents import TracingProcessor, set_trace_processors
 
 
+def _as_obj(value):
+    """把 span 里的 output 尽力还原成 dict/list。
+
+    ⚠️ 关键：SDK 的 FunctionSpanData.export() 会把 output 强转成字符串
+    （tracing/span_data.py:164 `"output": str(self.output)`），所以这里拿到的是
+    Python repr（单引号），json.loads 会失败 —— 必须再用 ast.literal_eval 兜一层。
+    """
+    if isinstance(value, (dict, list, tuple)):
+        return value
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or s[0] not in "{[":
+        return None
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            obj = parse(s)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            continue
+        if isinstance(obj, (dict, list, tuple)):
+            return obj
+    return None
+
+
+def _find_billing(node, depth=0):
+    """在嵌套结构里找带 response_time / usage.credits 的那层 dict，返回 (rt, credits)。"""
+    if depth > 6 or node is None:
+        return None
+    if isinstance(node, str):
+        return _find_billing(_as_obj(node), depth + 1)
+    if isinstance(node, dict):
+        usage = node.get("usage")
+        credits = usage.get("credits") if isinstance(usage, dict) else None
+        rt = node.get("response_time")
+        if rt is not None or credits is not None:
+            return rt, credits
+        for key in ("text", "content", "result"):     # MCP 会把 JSON 包在 text/content 里
+            found = _find_billing(node.get(key), depth + 1)
+            if found:
+                return found
+        return None
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            found = _find_billing(item, depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _billing_line(output):
     """从工具返回里抽计费摘要，返回 '计费: credits=1, 耗时=3.55s' 或 None。
 
-    只认「JSON 文本里带 response_time / usage.credits」的返回（典型是 Tavily 网关），
-    其它工具（本地 function_tool、无计费字段的 MCP 工具）一律返回 None，不打印噪音。
+    只认带 response_time / usage.credits 的返回（典型是 Tavily 网关）；
+    其它工具（本地 function_tool、无计费字段的 MCP 工具）一律 None，不打印噪音。
     """
-    chunks = []
-    if isinstance(output, dict):                       # MCP: {'type': 'text', 'text': '{json}'}
-        if isinstance(output.get("text"), str):
-            chunks.append(output["text"])
-    elif isinstance(output, (list, tuple)):            # MCP: [{'type': 'text', 'text': ...}]
-        for item in output:
-            if isinstance(item, dict) and isinstance(item.get("text"), str):
-                chunks.append(item["text"])
-    elif isinstance(output, str):                      # 直接返回字符串的工具
-        chunks.append(output)
-
-    for raw in chunks:
-        s = raw.strip()
-        if not s.startswith("{"):
-            continue
-        try:
-            data = json.loads(s)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        rt = data.get("response_time")
-        usage = data.get("usage")
-        credits = usage.get("credits") if isinstance(usage, dict) else None
-        if rt is None and credits is None:
-            continue
-        parts = []
-        if credits is not None:
-            parts.append(f"credits={credits}")
-        if rt is not None:
-            parts.append(f"耗时={rt}s")
-        return "计费: " + ", ".join(parts)
-    return None
+    found = _find_billing(output)
+    if not found:
+        return None
+    rt, credits = found
+    parts = []
+    if credits is not None:
+        parts.append(f"credits={credits}")
+    if rt is not None:
+        parts.append(f"耗时={rt}s")
+    return "计费: " + ", ".join(parts)
 
 
 class PrintProcessor(TracingProcessor):

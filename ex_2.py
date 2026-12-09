@@ -34,7 +34,11 @@ model = OpenAIChatCompletionsModel(model=qd1.model, openai_client=client)
 
 # 只保留 search；extract 需要时再放开（注意其 urls 是 oneOf[string,array]，
 # 模型容易把数组塞成字符串，会报 All URLs failed validation）。
+# ⚠️ tool_filter 的静态形式必须是 dict：{"allowed_tool_names": [...]} / {"blocked_tool_names": [...]}。
+#    直接传 list 会被当成「动态过滤器（callable）」，在 list_tools() 时报
+#    UserError: run_context and agent are required for dynamic tool filtering。
 TOOL_ALLOW = ["tavily_search"]
+TOOL_FILTER = {"allowed_tool_names": TOOL_ALLOW}
 
 # 票房类查询的权威源：猫眼（含移动端/分账页）、电影界、艺恩、票房榜聚合站
 BOX_OFFICE_DOMAINS = [
@@ -54,14 +58,19 @@ INSTRUCTIONS = (
     "3) 票房/排片/累计票房类查询，必须传 "
     f"include_domains={BOX_OFFICE_DOMAINS}；\n"
     "4) max_results 取 5，chunks_per_source 取 1，避免正文过长撑爆上下文；\n"
-    "5) 搜不到就换关键词再搜一次，最多两次，不要无限重试。\n"
+    "5) 若返回正文里的数字被网页结构剥离（只剩“万”“亿”字样、没有具体数字），"
+    "用 include_raw_content=\"markdown\" 再搜一次（仅一次）；\n"
+    "6) 搜不到就换关键词再搜一次，最多两次，不要无限重试。\n"
     "\n"
     "【三条硬约束】\n"
     "A. 票房、排片、累计票房等任何数字，必须能在工具返回的正文里找到原文；"
-    "找不到就直接说“没查到”，禁止用记忆、常识或推算补齐。\n"
+    "include_answer 里给出的金额同样要回正文核对，正文没有就不许写，"
+    "找不到就直说“没查到”，禁止用记忆、常识或推算补齐。\n"
     "B. 禁止引用含 oid= / cyou / 镜像域名 / facebook、微博、小红书帖子的结果；"
     "这类页面一律当噪音丢弃。\n"
-    "C. 回答末尾必须有【来源】小节，逐条列出实际用到的原始 URL；没有来源就不许给结论。"
+    "C. 回答末尾必须有【来源】小节，逐条粘贴工具结果里**原样出现过**的 URL；"
+    "禁止自行拼接、猜测或改写域名（例如把 www.maoyan.com 写成 piaofang.maoyan.com）；"
+    "没有来源就不许给结论。"
 )
 
 
@@ -107,7 +116,7 @@ async def main():
             "headers": {"Authorization": f"Bearer {tr_tk}"},
         },
         cache_tools_list=True,
-        tool_filter=TOOL_ALLOW,     # 名字取自 list_tools() 实测结果，写错会导致工具全被过滤
+        tool_filter=TOOL_FILTER,    # 静态白名单（dict），名字取自 list_tools() 实测结果
     ) as server:
         tools = await server.list_tools()
         print("MCP 工具清单:", [t.name for t in tools])
@@ -122,7 +131,7 @@ async def main():
         )
 
         # MCP 必须在已连接的 async 上下文里跑，不能用 Runner.run_sync
-        answer = await run_with_retry(my_agent, "今天电影票房数据")
+        answer = await run_with_retry(my_agent, "今天经济要闻")
         print("\n===== 最终回答 =====")
         print(answer)
 
