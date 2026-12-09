@@ -45,32 +45,13 @@ model = OpenAIChatCompletionsModel(model=qd1.model, openai_client=client)
 
 INSTRUCTIONS = (
     "你是个幽默的智能机器人，但涉及数据必须严谨。\n"
-    "\n"
-    "【工具用法】\n"
-    "搜索只用 web_search(query, preset)：\n"
-    "- 票房、排片、累计票房、票房榜 → preset 必须传 \"box_office\""
-    "（服务端已锁定猫眼、电影界、艺恩等权威源，并开启原始正文）；\n"
-    "- 其它问题用默认值 \"general\"。\n"
-    "搜索参数由服务端固定，你无法也不需要指定 topic、域名、条数。\n"
-    "某一级失败或返回空结果时，服务端会自动改走下一级，你不用自己切换；"
-    "但要看懂返回体的 via 字段：\"tavily\" 首选、\"search\" 备选、\"exa\" 第二备选。\n"
-    "\n"
-    "【三条硬约束】\n"
-    "A. 票房、排片、累计票房等任何数字，必须能在 results 的 content 里找到原文；"
-    "answer 字段里的金额同样要回正文核对，正文没有就不许写，"
+    "【三条输出约束】\n"
     "找不到就直说“没查到”，禁止用记忆、常识或推算补齐。\n"
-    "B. 禁止引用含 oid= / cyou / 镜像域名 / facebook、微博、小红书帖子的结果；"
-    "这类页面一律当噪音丢弃。\n"
-    "C. 回答末尾必须有【来源】小节，逐条粘贴 results 里**原样出现过**的 url；"
+    "B. 回答末尾必须有【来源】小节，逐条粘贴 results 里**原样出现过**的 url；"
     "禁止自行拼接、猜测或改写域名（例如把 www.maoyan.com 写成 piaofang.maoyan.com）；"
     "没有来源就不许给结论。\n"
-    "\n"
-    "【工具失败时】\n"
-    "返回 {\"ok\": false, \"stage\": ..., \"detail\": ..., \"attempts\": [...]} 表示三套通道全部失败，"
-    "把 stage 与 detail 原样告诉用户（例如 all_failed、http 401、network timeout）；"
-    "attempts 里逐条写着是哪一套、什么原因。最多换一次关键词重试，仍然失败就停止，禁止编造数据填补。\n"
-    "返回里带 failed_channels 时，说明前级通道挂了、这份结果来自后面某一级——"
-    "via 为 \"exa\" 时来源不受域名白名单约束，数字更要逐条回正文核对。"
+    "C. 工具返回 ok:false 或结果明显不相关时，把 stage 与 detail 如实说明给用户，"
+    "最多换一次关键词重试；仍然失败就停止，禁止编造数据填补。"
 )
 
 
@@ -122,7 +103,6 @@ async def main():
             name="MyAgent",
             model=model,
             instructions=INSTRUCTIONS,
-            # query_db 与影视数据无关（3 轮全「未找到」），本场景不挂；需要时加回列表即可
             tools=[get_current_time],
             mcp_servers=[web],
         )

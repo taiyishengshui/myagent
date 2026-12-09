@@ -165,9 +165,16 @@ async with MCPServerStdio(name="web-search", params={...}) as web:
 （`tavily` / `search` / `exa`）；前级失败过时返回体带 `failed_channels`，
 逐条写着是哪一套、什么原因。
 
-搜索参数固定在服务端，模型只能传 `query` 和 `preset`。
-指令里保留三条硬约束：数字必须有正文原文出处、禁止引用镜像站与社媒、
-末尾必须列原样出现过的来源 URL。另有空输出自动重试一次。
+分工是**调用约定归工具、输出约束归 agent**：
+
+| 内容 | 写在哪 | 原因 |
+|---|---|---|
+| preset 怎么选、参数已锁定、`via`/`failed_channels`/`attempts` 含义 | 服务端 `web_search` 的 docstring（即 tool description） | 每次调用模型都能看到，换脚本换模型都不用重抄 |
+| 降级链顺序、噪音源过滤、正文截断 | 服务端代码 | 代码强制，不靠模型自觉 |
+| 数字要有正文原文、末尾列原样来源 URL、失败如实说明 | `ex_2.py` 的 `INSTRUCTIONS` | 属于「回答怎么写」，工具管不了 |
+
+`ex_2.py` 的指令因此只剩三条输出约束；工具用法不再在 agent 侧重复一遍。
+另有空输出自动重试一次。
 
 Exa 为什么用 REST 而不是托管 MCP：MCP 返回整页全文无法截断（2 条结果就 137KB），
 额度耗尽时不报错而是长时间挂住，也拿不到 `costDollars`。
@@ -199,10 +206,12 @@ web_search(query: str, preset: str = "general")   # TAVILY → SEARCH → Exa �
 
 服务端固定参数：`topic=general`（物理禁止 news）、`search_depth=basic`、
 `include_answer=basic`、`max_results=5`、`chunks_per_source=1`。
-另外做四件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
-逐级降级（`ENABLE_FALLBACK=False` 可关掉 Exa 那级）、返回体保留 `response_time`
-与 `usage.credits` 供计费行解析、失败时返回结构化错误 JSON
-（`{ok:false, stage, detail, status, attempts}`）而不是直接抛异常
+另外做五件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
+逐级降级（`ENABLE_FALLBACK=False` 可关掉 Exa 那级）、
+**噪音源过滤**（`_is_noise()` 按 `oid=` / `.cyou` / facebook / 微博 / 小红书 直接剔除，
+返回体带 `dropped_noise` 条数——这类链接模型根本看不到，就不存在「引用」的可能）、
+返回体保留 `response_time` 与 `usage.credits` 供计费行解析、
+失败时返回结构化错误 JSON（`{ok:false, stage, detail, status, attempts}`）而不是直接抛异常
 ——SDK 会把工具异常吞成一句 `Error executing tool web_search`，且 stdio 子进程的
 stderr 不会进日志，只有把原因放进返回值，模型和日志才看得到。
 

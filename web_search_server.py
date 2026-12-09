@@ -51,6 +51,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:                                    # 标准环境
     import httpx
@@ -102,6 +103,31 @@ MAX_CONTENT_CHARS = 1200         # general：单条摘要截断，防撑爆 cont
 RAW_CONTENT_CHARS = 1800         # box_office：原始 markdown 多留一点，数字常在页面中段
 HTTP_TIMEOUT = 40.0              # 网关 search 常 2~8s，留足余量
 
+# ── 噪音源过滤（代码级，不靠 instructions 提醒）────────────────────────────
+# 只按用户明确的清单来（oid= / cyou / 镜像域名 / facebook、微博、小红书），不擅自扩大：
+# 多加一类就可能误删可用来源，而且多一条规则也意味着多一处误伤。
+NOISE_HOSTS = (
+    "facebook.com", "weibo.com", "weibo.cn", "xiaohongshu.com", "xhslink.com",
+)
+NOISE_HOST_SUFFIXES = (".cyou",)   # 常见镜像站后缀
+NOISE_URL_MARKERS = ("oid=",)
+
+
+def _is_noise(url: str) -> bool:
+    """判断这条结果该不该丢。只看 URL，不看标题/正文。"""
+    u = (url or "").strip().lower()
+    if not u:
+        return True
+    if any(marker in u for marker in NOISE_URL_MARKERS):
+        return True
+    host = urlparse(u).hostname or ""
+    if not host:
+        return True
+    if any(host == h or host.endswith("." + h) for h in NOISE_HOSTS):
+        return True
+    return any(host.endswith(suffix) for suffix in NOISE_HOST_SUFFIXES)
+
+
 # ── ③ Exa 第二备选 ─────────────────────────────────────────────────────────
 # 正文必须在服务端截断：不截时 2 条结果就有 137600 字节（整页全文），必爆 context；
 # maxCharacters=800 实测 3 条结果约 4KB。下面还会再截一次兜底。
@@ -115,9 +141,9 @@ ENABLE_FALLBACK = True
 _server = MCPServer(
     name="web-search",
     instructions=(
-        "统一联网检索。web_search(query, preset) 即可，搜索参数已由服务端锁定；"
-        "服务端按 TAVILY → SEARCH → Exa 逐级降级，返回体的 via 字段标明"
-        "结果来自哪一套（tavily / search / exa），你不用自己判断该用哪个。"
+        "统一联网检索服务。搜索参数已锁定，只需传 query 与 preset；"
+        "通道顺序、返回字段（via / failed_channels / attempts）、噪音过滤规则"
+        "都写在 web_search 的工具描述里。"
     ),
 )
 
@@ -196,8 +222,13 @@ async def _gateway(prefix: str, query: str, preset: str) -> dict:
         return _fail("bad_json", resp.text, status=resp.status_code,
                      endpoint=endpoint, channel=prefix.lower())
 
-    results = [
-        {
+    results = []
+    dropped = 0
+    for item in (data.get("results") or [])[: FIXED_PARAMS["max_results"]]:
+        if _is_noise(item.get("url")):          # 噪音源在服务端直接删，模型看不到就不会引
+            dropped += 1
+            continue
+        results.append({
             "title": item.get("title"),
             "url": item.get("url"),
             # box_office 走 raw_content（完整 markdown，带数字），general 走摘要
@@ -207,12 +238,11 @@ async def _gateway(prefix: str, query: str, preset: str) -> dict:
                 else (item.get("content") or ""),
                 RAW_CONTENT_CHARS if preset == "box_office" else MAX_CONTENT_CHARS,
             ),
-        }
-        for item in (data.get("results") or [])[: FIXED_PARAMS["max_results"]]
-    ]
+        })
+
     usage = data.get("usage") or {}
-    _log(f"{prefix.lower()} ok results={len(results)} credits={usage.get('credits')} "
-         f"rt={data.get('response_time')}s")
+    _log(f"{prefix.lower()} ok results={len(results)} dropped_noise={dropped} "
+         f"credits={usage.get('credits')} rt={data.get('response_time')}s")
 
     return {
         "ok": True,
@@ -220,6 +250,7 @@ async def _gateway(prefix: str, query: str, preset: str) -> dict:
         "query": data.get("query", query),
         "answer": data.get("answer"),
         "results": results,
+        "dropped_noise": dropped,
         "response_time": data.get("response_time"),
         # 保留网关原始的 usage 结构（trace_log 的计费行按 usage.credits 取值）
         "usage": {"credits": usage.get("credits")},
@@ -269,7 +300,11 @@ async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
                      endpoint=endpoint, channel="exa")
 
     results = []
+    dropped = 0
     for item in (data.get("results") or [])[:n]:
+        if _is_noise(item.get("url")):
+            dropped += 1
+            continue
         text = item.get("text") or ""
         if len(text) > EXA_MAX_CHARS:            # 二次兜底，防服务端不守 maxCharacters
             text = text[:EXA_MAX_CHARS] + "…[truncated]"
@@ -282,13 +317,14 @@ async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
 
     cost = data.get("costDollars")
     total = cost.get("total") if isinstance(cost, dict) else None
-    _log(f"exa ok results={len(results)} cost={total} USD")
+    _log(f"exa ok results={len(results)} dropped_noise={dropped} cost={total} USD")
 
     out = {
         "ok": True,
         "via": "exa",
         "query": query,
         "results": results,
+        "dropped_noise": dropped,
         "request_id": data.get("requestId"),
         "cost_usd": total,
         # Exa 按美元计费，不是积分；带单位塞进 credits，日志里才不会误读成积分
@@ -303,19 +339,36 @@ async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
 # ── 对外工具 ──────────────────────────────────────────────────────────────
 @_server.tool()
 async def web_search(query: str, preset: str = "general") -> str:
-    """联网搜索网页并返回正文摘要（TAVILY → SEARCH → Exa 三级逐级降级）。
+    """联网搜索网页并返回正文摘要。搜索参数已由服务端固定，只能传 query 与 preset。
+
+    三套通道由服务端按 TAVILY → SEARCH → Exa 逐级降级，某一级失败或返回 0 条会自动
+    走下一级。调用方不需要自己切换通道，也不需要指定 topic / 域名 / 条数。
 
     Args:
-        query: 要查的内容，写清楚主体 + 时间，例如「今日电影票房 排行榜」。
-        preset: 搜索范围。general（默认，通用网页）；box_office（电影票房/排片专用，
-            已锁定猫眼、电影界、艺恩、票房榜等权威源）。
+        query: 要查的内容，写清主体 + 时间，例如「今日电影票房 排行榜」。
+        preset: 搜索范围，只有两个合法值：
+            - "general"（默认）：通用网页搜索。
+            - "box_office"：电影票房 / 排片 / 累计票房 / 票房榜专用。服务端已锁定
+              猫眼、电影界、艺恩、58921 等权威源并开启原始正文，问这类问题必须用它。
 
     Returns:
-        JSON 字符串。成功：{ok:true, via:"tavily"|"search"|"exa", query, answer?,
-        results:[{title,url,content}], usage:{credits}, failed_channels?}；失败：
-        {ok:false, stage, detail, attempts?}。via 标明命中的是哪一套——tavily 首选、
-        search 备选、exa 第二备选；只要不是 tavily，就说明前级挂了，原因在
-        failed_channels / attempts 里。Exa 结果不在域名白名单内，数字必须回正文核对。
+        JSON 字符串，字段含义：
+        - ok / stage / detail：成功为 true；失败为 false，stage 取
+          config / network / http / bad_json / empty / all_failed / preset 之一，
+          detail 是原始错误文本（有状态码时另带 status 与 endpoint）。
+        - via：命中的通道——tavily（首选）/ search（备选）/ exa（第二备选）。
+          只要不是 tavily，就说明前级不可用，原因见 failed_channels。
+        - failed_channels：仅在前级失败过时出现，逐条 {channel, stage, detail, status}。
+        - attempts：仅 stage=all_failed 时出现，三套通道各自的失败原因。
+        - results：已剔除噪音源（oid= / .cyou 镜像 / facebook / 微博 / 小红书）后的
+          [{title, url, content}]，content 为截断后的正文摘要。exa 通道另带 published。
+        - dropped_noise：被剔除的噪音条数。
+        - answer：网关提炼的结论，**不是数据源**；其中的金额、数字必须回 results.content 核对。
+        - usage.credits：网关积分；Exa 通道为 "x USD" 形式的美元金额。
+
+    调用方需自行遵守（工具无法代为保证）：
+        数字必须能在 results.content 里找到原文；回答末尾列 results 中原样出现过的 url，
+        不得自行拼接或改写域名；查不到就如实说没查到，禁止用记忆或推算补齐。
     """
     # 参数错不是通道故障，直接返回，别浪费后面几级的调用
     if preset not in PRESETS:
