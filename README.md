@@ -9,7 +9,6 @@
 myagent/
 ├── ex_1.py            # 最小可跑示例：第三方渠道 + 同步运行
 ├── ex_2.py            # 只连本地检索服务（票房查询）
-├── ag8.py             # 直连远程 Tavily MCP 网关（Streamable HTTP）
 ├── web_search_server.py  # 统一检索服务：主通道 + Exa 备用，代码级自动 fallback
 ├── get_config.py      # 公共模块：按前缀读整组环境变量
 ├── trace_log.py       # 公共模块：模型请求 / 工具调用全链路日志
@@ -197,16 +196,6 @@ stderr 不会进日志，只有把原因放进返回值，模型和日志才看�
 
 > `BASE_URL` 别手工拼 `/search`：`.env` 里那份通常已经带上，再拼一次会变成
 > `/search/search`，网关回 `404 no such endpoint`。`_endpoint()` 已做归一化。
-
-### ag8.py —— 直连远程 MCP 网关
-
-```bash
-python ag8.py
-```
-
-不走本地服务，直接 `MCPServerStreamableHttp` 连网关，先打印服务端真实工具清单，
-再让 agent 自行选工具。`TOOL_ALLOW` 留空表示全量暴露；填名字后会自动包成
-`{"allowed_tool_names": [...]}` 收紧权限。
 
 ## 硬性约束（都踩过）
 
