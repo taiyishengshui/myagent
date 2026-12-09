@@ -30,6 +30,10 @@
 ⏱ 时间戳：每条日志的首行前自动加 [YYYY-MM-DD HH:MM:SS]（控制台与文件一致），
    方便按时间检索；一条日志内的多行详情（如 indent JSON）不重复打戳，归属其首行时刻。
 
+💰 计费行：工具返回里若带 response_time / usage.credits（典型为 Tavily 网关），
+   会在「结果」后额外打印一行 `计费: credits=1, 耗时=3.55s`，可直接 grep「计费:」统计积分。
+   其它工具（本地 function_tool、无计费字段的 MCP 工具）不打印该行。
+
 🔒 安全：本模块会原样记录模型输入/输出与工具参数，里面可能是明文 API key 或敏感数据。
     日志文件仅限本地调试，已加入 .gitignore（整个 log/ 目录与 *.log 都忽略）禁止上传；
     上线前关闭：enable_trace_log(to_file=False) 或干脆不调用本模块。
@@ -47,6 +51,47 @@ from datetime import date, datetime
 from pathlib import Path
 
 from agents import TracingProcessor, set_trace_processors
+
+
+def _billing_line(output):
+    """从工具返回里抽计费摘要，返回 '计费: credits=1, 耗时=3.55s' 或 None。
+
+    只认「JSON 文本里带 response_time / usage.credits」的返回（典型是 Tavily 网关），
+    其它工具（本地 function_tool、无计费字段的 MCP 工具）一律返回 None，不打印噪音。
+    """
+    chunks = []
+    if isinstance(output, dict):                       # MCP: {'type': 'text', 'text': '{json}'}
+        if isinstance(output.get("text"), str):
+            chunks.append(output["text"])
+    elif isinstance(output, (list, tuple)):            # MCP: [{'type': 'text', 'text': ...}]
+        for item in output:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+    elif isinstance(output, str):                      # 直接返回字符串的工具
+        chunks.append(output)
+
+    for raw in chunks:
+        s = raw.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            data = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        rt = data.get("response_time")
+        usage = data.get("usage")
+        credits = usage.get("credits") if isinstance(usage, dict) else None
+        if rt is None and credits is None:
+            continue
+        parts = []
+        if credits is not None:
+            parts.append(f"credits={credits}")
+        if rt is not None:
+            parts.append(f"耗时={rt}s")
+        return "计费: " + ", ".join(parts)
+    return None
 
 
 class PrintProcessor(TracingProcessor):
@@ -97,6 +142,9 @@ class PrintProcessor(TracingProcessor):
             self._out(f"\n----- 工具调用: {info.get('name')} -----")
             self._out("参数: " + str(info.get("input")))
             self._out("结果: " + str(info.get("output")))
+            billing = _billing_line(info.get("output"))
+            if billing:
+                self._out(billing)      # 单独一行，方便直接 grep「计费:」核对积分消耗
 
     def on_trace_end(self, trace):
         self._out(f"\n[TRACE 结束] {trace.name}")
