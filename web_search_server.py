@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""web_search_server.py —— 统一检索服务（主通道 Tavily 网关 + 备用 Exa），对外是 MCP。
+"""web_search_server.py —— 统一检索服务（三套通道：TAVILY → SEARCH → EXA），对外是 MCP。
 
 为什么要有这一层
     直接连远程网关时，搜索参数（禁 topic=news、必开 include_answer、域名白名单、
@@ -9,14 +9,14 @@
 
 为什么备用检索也放在服务端
     放客户端（本地 function_tool）有两个毛病：配置分散在两个文件；主备切换靠
-    instructions 让模型判断，模型可能跳过主通道、也可能失败后不切。
+    instructions 让模型判断，模型可能跳过前级、也可能失败后不切。
     放到服务端后，web_search 内部就能自己兜底——代码级 fallback，模型零决策。
 
-    ┌────────────┐  stdio/HTTP  ┌───────────────────┐  HTTPS  ┌──────────────┐
-    │  agent 脚本 │ ───────────► │ web_search_server │ ──────► │ 主通道 SEARCH │
-    │            │   JSON-RPC   │  web_search       │         └──────────────┘
-    │            │              │   └─失败自动切─────┼──HTTPS─► Exa api.exa.ai
-    └────────────┘              └───────────────────┘         └──────────────┘
+    ┌────────────┐  stdio/HTTP  ┌───────────────────┐  HTTPS  ┌──────────────────┐
+    │  agent 脚本 │ ───────────► │ web_search_server │ ───────► │ ①TAVILY 网关 首选 │
+    │            │   JSON-RPC   │  web_search       │ ───────► │ ②SEARCH 网关 备选 │
+    │            │              │  逐级降级 ────────┼──HTTPS─► │ ③Exa 第二备选     │
+    └────────────┘              └───────────────────┘         └──────────────────┘
 
 两种跑法（同一份代码，靠环境变量切换）
     1) stdio（默认）：由 agent 拉起子进程，随脚本生灭，不用常驻、不用管端口。
@@ -39,7 +39,8 @@
 
 🔒 安全
     token 走 load_provider(前缀)，不硬编码、不打印值。
-    主通道：SEARCH_TOKEN / SEARCH_BASE_URL；备用：EXA_TOKEN / EXA_BASE_URL。
+    链路：① TAVILY_* ② SEARCH_*（同协议，换网关）③ EXA_*（另一种协议）。
+    某套缺 BASE_URL 或 TOKEN 时自动跳过、继续下一级，不算整体失败。
 
 ⚠️ BASE_URL 的写法
     .env 里可能写成 https://host/tavily/search（已含 /search），也可能写成
@@ -62,9 +63,11 @@ from get_config import load_provider
 
 HERE = Path(__file__).parent
 
-# 主通道 / 备用通道各自的 .env 前缀
-PRIMARY_ENV_PREFIX = "SEARCH"     # 想切另一套网关改成 "TAVILY"（两套凭证都可用）
-EXA_ENV_PREFIX = "EXA"
+# ── 通道链：顺序即优先级 ───────────────────────────────────────────────────
+# 前两套是同一套 Tavily 网关协议（只换 host 和 token），第三套 Exa 协议不同，
+# 所以拆成两个常量：循环走 GATEWAY_CHAIN，最后再单独试 Exa。
+GATEWAY_CHAIN = ["TAVILY", "SEARCH"]   # ① 首选 ② 备选；调换顺序即可换优先级
+EXA_ENV_PREFIX = "EXA"                 # ③ 第二备选
 
 # 票房/排片类查询的权威源
 BOX_OFFICE_DOMAINS = [
@@ -97,23 +100,24 @@ FIXED_PARAMS = {
 
 MAX_CONTENT_CHARS = 1200         # general：单条摘要截断，防撑爆 context
 RAW_CONTENT_CHARS = 1800         # box_office：原始 markdown 多留一点，数字常在页面中段
-HTTP_TIMEOUT = 40.0              # 主通道 search 常 2~8s，留足余量
+HTTP_TIMEOUT = 40.0              # 网关 search 常 2~8s，留足余量
 
-# ── Exa 备用通道 ───────────────────────────────────────────────────────────
+# ── ③ Exa 第二备选 ─────────────────────────────────────────────────────────
 # 正文必须在服务端截断：不截时 2 条结果就有 137600 字节（整页全文），必爆 context；
 # maxCharacters=800 实测 3 条结果约 4KB。下面还会再截一次兜底。
 EXA_MAX_CHARS = 800
 EXA_NUM_RESULTS = 5
 EXA_TIMEOUT = 40.0
 
-# 主通道失败时是否自动切 Exa。只想走主通道就改成 False。
+# 前级全部不可用时是否继续往下一级降级。只想走单一通道就改成 False。
 ENABLE_FALLBACK = True
 
 _server = MCPServer(
     name="web-search",
     instructions=(
         "统一联网检索。web_search(query, preset) 即可，搜索参数已由服务端锁定；"
-        "主通道不可用时服务端会自动切到备用通道，返回体的 via 字段标明结果来自哪条通道。"
+        "服务端按 TAVILY → SEARCH → Exa 逐级降级，返回体的 via 字段标明"
+        "结果来自哪一套（tavily / search / exa），你不用自己判断该用哪个。"
     ),
 )
 
@@ -153,23 +157,23 @@ def _endpoint(prefix: str, path: str = "/search") -> str:
     return base if base.endswith(path) else base + path
 
 
-# ── 主通道 ────────────────────────────────────────────────────────────────
-async def _primary(query: str, preset: str) -> dict:
-    """调主通道。返回 {ok:True, ...} 或 {ok:False, stage, detail, ...}。"""
+# ── ①② Tavily 协议网关（TAVILY / SEARCH 同协议，只换 host 与 token）──────
+async def _gateway(prefix: str, query: str, preset: str) -> dict:
+    """调某一套网关。返回 {ok:True, via:<前缀小写>, ...} 或 {ok:False, stage, detail, ...}。"""
     if preset not in PRESETS:
         return _fail("preset", f"未知 preset: {preset!r}，可选 {list(PRESETS)}")
 
     try:
-        cfg = load_provider(PRIMARY_ENV_PREFIX)
-        token = cfg.get(f"{PRIMARY_ENV_PREFIX}_TOKEN") or cfg.key
-        endpoint = _endpoint(PRIMARY_ENV_PREFIX)
+        cfg = load_provider(prefix)
+        token = cfg.get(f"{prefix}_TOKEN") or cfg.key
+        endpoint = _endpoint(prefix)
         if not token:
-            raise RuntimeError(f"缺 {PRIMARY_ENV_PREFIX}_TOKEN")
+            raise RuntimeError(f"缺 {prefix}_TOKEN")
     except Exception as e:
-        return _fail("config", e, channel="primary")
+        return _fail("config", e, channel=prefix.lower())
 
     payload = {"query": query, **FIXED_PARAMS, **PRESETS[preset]}
-    _log(f"primary preset={preset} endpoint={endpoint} query={query!r}")
+    _log(f"{prefix.lower()} preset={preset} endpoint={endpoint} query={query!r}")
 
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
@@ -179,17 +183,18 @@ async def _primary(query: str, preset: str) -> dict:
                 json=payload,
             )
     except Exception as e:                                  # 网络层：超时 / DNS / TLS
-        return _fail("network", f"{type(e).__name__}: {e}", endpoint=endpoint, channel="primary")
+        return _fail("network", f"{type(e).__name__}: {e}", endpoint=endpoint,
+                     channel=prefix.lower())
 
     if resp.status_code >= 400:                             # HTTP 层：401 / 404 / 429 / 5xx
         return _fail("http", resp.text, status=resp.status_code,
-                     endpoint=endpoint, channel="primary")
+                     endpoint=endpoint, channel=prefix.lower())
 
     try:
         data = resp.json()
     except ValueError:
         return _fail("bad_json", resp.text, status=resp.status_code,
-                     endpoint=endpoint, channel="primary")
+                     endpoint=endpoint, channel=prefix.lower())
 
     results = [
         {
@@ -206,12 +211,12 @@ async def _primary(query: str, preset: str) -> dict:
         for item in (data.get("results") or [])[: FIXED_PARAMS["max_results"]]
     ]
     usage = data.get("usage") or {}
-    _log(f"primary ok results={len(results)} credits={usage.get('credits')} "
+    _log(f"{prefix.lower()} ok results={len(results)} credits={usage.get('credits')} "
          f"rt={data.get('response_time')}s")
 
     return {
         "ok": True,
-        "via": "primary",
+        "via": prefix.lower(),
         "query": data.get("query", query),
         "answer": data.get("answer"),
         "results": results,
@@ -221,7 +226,7 @@ async def _primary(query: str, preset: str) -> dict:
     }
 
 
-# ── 备用通道：Exa ─────────────────────────────────────────────────────────
+# ── ③ 第二备选：Exa（协议不同，参数单独拼）────────────────────────────────
 async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
     """调 Exa 官方 REST。返回 {ok:True, ...} 或 {ok:False, stage, detail, ...}。"""
     try:
@@ -288,17 +293,17 @@ async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
         "cost_usd": total,
         # Exa 按美元计费，不是积分；带单位塞进 credits，日志里才不会误读成积分
         "usage": {"credits": f"{total} USD"} if total is not None else None,
-        "note": "备用通道结果未经域名白名单过滤，数字必须回正文核对后才能采信。",
+        "note": "Exa 结果未经域名白名单过滤，数字必须回正文核对后才能采信。",
     }
     if not results:
-        out["note"] = "备用通道未返回任何结果，换更具体的说法再试一次。"
+        out["note"] = "Exa 未返回任何结果，换更具体的说法再试一次。"
     return out
 
 
 # ── 对外工具 ──────────────────────────────────────────────────────────────
 @_server.tool()
 async def web_search(query: str, preset: str = "general") -> str:
-    """联网搜索网页并返回正文摘要（主通道失败会自动切备用通道）。
+    """联网搜索网页并返回正文摘要（TAVILY → SEARCH → Exa 三级逐级降级）。
 
     Args:
         query: 要查的内容，写清楚主体 + 时间，例如「今日电影票房 排行榜」。
@@ -306,61 +311,52 @@ async def web_search(query: str, preset: str = "general") -> str:
             已锁定猫眼、电影界、艺恩、票房榜等权威源）。
 
     Returns:
-        JSON 字符串。成功：{ok:true, via:"primary"|"exa", query, answer?, results:
-        [{title,url,content}], usage:{credits}, primary_error?}；失败：{ok:false,
-        stage, detail, status?, endpoint?}。via 为 "exa" 表示主通道失败后由服务端
-        自动切换，此时 primary_error 保留主通道的失败原因，且来源不再受域名白名单
-        约束，数字必须回正文核对。answer 是网关提炼的结论，同样要回正文印证。
+        JSON 字符串。成功：{ok:true, via:"tavily"|"search"|"exa", query, answer?,
+        results:[{title,url,content}], usage:{credits}, failed_channels?}；失败：
+        {ok:false, stage, detail, attempts?}。via 标明命中的是哪一套——tavily 首选、
+        search 备选、exa 第二备选；只要不是 tavily，就说明前级挂了，原因在
+        failed_channels / attempts 里。Exa 结果不在域名白名单内，数字必须回正文核对。
     """
-    # 参数错不是通道故障，直接报错，别浪费一次 Exa 调用
+    # 参数错不是通道故障，直接返回，别浪费后面几级的调用
     if preset not in PRESETS:
         return json.dumps(_fail("preset", f"未知 preset: {preset!r}，可选 {list(PRESETS)}"),
                           ensure_ascii=False, indent=1)
 
-    primary = await _primary(query, preset)
+    failures = []
 
-    # 主通道可用：直接返回
-    if primary.get("ok") and primary.get("results"):
-        return json.dumps(primary, ensure_ascii=False, indent=1)
+    # ①② Tavily 协议网关：前一级不可用才走下一级
+    for prefix in GATEWAY_CHAIN:
+        got = await _gateway(prefix, query, preset)
+        if got.get("ok") and got.get("results"):
+            if failures:                     # 前级挂过，把原因一并带出去
+                got["failed_channels"] = failures
+            return json.dumps(got, ensure_ascii=False, indent=1)
 
-    # 主通道失败或空结果：代码级兜底，模型不需要判断该不该切
-    reason = "empty" if primary.get("ok") else primary.get("stage", "unknown")
-    _log(f"primary unusable ({reason}) → fallback to exa, enabled={ENABLE_FALLBACK}")
-    if not ENABLE_FALLBACK:
-        return json.dumps(primary, ensure_ascii=False, indent=1)
+        if got.get("ok"):                    # 通着但 0 条结果，也算这一级没解决
+            reason = {"channel": prefix.lower(), "stage": "empty",
+                      "detail": "该通道返回 0 条结果"}
+        else:
+            reason = {"channel": prefix.lower(),
+                      **{k: got.get(k) for k in ("stage", "detail", "status") if got.get(k)}}
+        failures.append(reason)
+        _log(f"{prefix.lower()} unusable ({reason.get('stage')}) → 降级")
 
-    primary_error = {k: primary.get(k) for k in ("stage", "detail", "status") if primary.get(k)}
-    if primary.get("ok"):
-        primary_error = {"stage": "empty", "detail": "主通道返回 0 条结果"}
+    # ③ Exa：只有允许降级时才试
+    if ENABLE_FALLBACK:
+        alt = await _exa(query, EXA_NUM_RESULTS)
+        if alt.get("ok"):
+            if failures:
+                alt["failed_channels"] = failures
+            return json.dumps(alt, ensure_ascii=False, indent=1)
+        failures.append({"channel": "exa",
+                         **{k: alt.get(k) for k in ("stage", "detail", "status") if alt.get(k)}})
 
-    alt = await _exa(query, EXA_NUM_RESULTS)
-    alt["primary_error"] = primary_error
-    if alt.get("ok"):
-        return json.dumps(alt, ensure_ascii=False, indent=1)
-
-    # 两条都失败：把两边原因一起返回，别让模型瞎猜
+    # 全都不可用：每一级的失败原因一起返回，别让模型瞎猜
     return json.dumps(
-        _fail("both_failed", "主通道与备用通道均失败",
-              primary=primary_error,
-              exa={k: alt.get(k) for k in ("stage", "detail", "status") if alt.get(k)}),
+        _fail("all_failed",
+              "三套检索通道均不可用" if ENABLE_FALLBACK else "前两级检索通道均不可用",
+              attempts=failures),
         ensure_ascii=False, indent=1)
-
-
-@_server.tool()
-async def exa_search(query: str, num_results: int = EXA_NUM_RESULTS) -> str:
-    """备用检索（Exa 语义搜索）。一般不用它——web_search 已内置自动兜底。
-
-    只在需要「按语义找某类页面」时显式使用，例如找某主题的深度文章，
-    或主通道结果明显不相关、想换一路检索源。
-
-    Args:
-        query: 自然语言描述想要什么内容，例如「2026年12月9日 中国内地 单日票房 排行」。
-        num_results: 返回条数，默认 5，最多 10。
-
-    Returns:
-        与 web_search 相同结构，via 恒为 "exa"，另带 cost_usd（美元）与 note。
-    """
-    return json.dumps(await _exa(query, num_results), ensure_ascii=False, indent=1)
 
 
 def main() -> None:

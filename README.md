@@ -9,7 +9,7 @@
 myagent/
 ├── ex_1.py            # 最小可跑示例：第三方渠道 + 同步运行
 ├── ex_2.py            # 只连本地检索服务（票房查询）
-├── web_search_server.py  # 统一检索服务：主通道 + Exa 备用，代码级自动 fallback
+├── web_search_server.py  # 统一检索服务：TAVILY → SEARCH → Exa 三级降级
 ├── get_config.py      # 公共模块：按前缀读整组环境变量
 ├── trace_log.py       # 公共模块：模型请求 / 工具调用全链路日志
 ├── .env               # 真实配置（已在 .gitignore，禁止提交）
@@ -52,12 +52,17 @@ LLM_API_KEY=...
 LLM_BASE_URL=...
 LLM_MODEL=...
 
-# 检索网关（当前用这套；代码里 PRIMARY_ENV_PREFIX = "SEARCH"）
+# ① 首选检索网关（Tavily 协议）
+TAVILY_TOKEN=...
+TAVILY_BASE_URL=...          # 写成 .../tavily 或 .../tavily/search 都行，代码会归一化
+TAVILY_MCP_URL=...           # 网关自带的 MCP 地址，当前代码未使用
+
+# ② 备选检索网关（同为 Tavily 协议，换个 host 而已）
 SEARCH_TOKEN=...
-SEARCH_BASE_URL=...          # 写成 .../tavily 或 .../tavily/search 都行，代码会归一化
+SEARCH_BASE_URL=...
 SEARCH_MCP_URL=...
 
-# 备用检索：Exa 官方 REST（ex_2.py 的 exa_search 工具用）
+# ③ 第二备选：Exa 官方 REST（协议不同，参数单独拼）
 EXA_TOKEN=...                # 有 key 后不再受免费额度限制
 EXA_BASE_URL=...             # 可写 .../search 或只到主机，代码会归一化
 EXA_MCP_URL=...              # 托管 MCP 地址，当前代码未使用，留作备用
@@ -68,8 +73,9 @@ YD_BASE_URL=...
 YD_MODEL=...
 ```
 
-`.env` 里还并存一套 `TAVILY_*`，与 `SEARCH_*` 是两个不同网关、两端都能通；
-把 `web_search_server.py` 里的 `PRIMARY_ENV_PREFIX` 改成 `"TAVILY"` 即可切过去。
+三套检索凭证按 **TAVILY → SEARCH → Exa** 的顺序组成降级链，顺序即优先级，
+在 `web_search_server.py` 里改 `GATEWAY_CHAIN = ["TAVILY", "SEARCH"]` 即可调换。
+某套缺 `BASE_URL` 或 `TOKEN` 时会被跳过、自动走下一级，不算整体失败。
 
 > `.env.example` 里还是旧的 `AGENT_*` 前缀，与实际不一致，以本节为准。
 
@@ -147,13 +153,17 @@ async with MCPServerStdio(name="web-search", params={...}) as web:
     agent = Agent(..., tools=[get_current_time], mcp_servers=[web])
 ```
 
-主备两条通道都在服务端，**主通道失败由服务端自动切 Exa**，模型不需要判断：
+三套通道都在服务端，**逐级降级全由代码决定**，模型不需要判断：
 
-| 通道 | 工具 | 触发条件 |
+| 级别 | `.env` 前缀 | 触发条件 |
 |---|---|---|
-| 主通道 | `web_search(query, preset)` 内部优先走 SEARCH 网关 | 默认 |
-| 备用 | 同上，服务端内部切 Exa REST（`via: "exa"`） | 主通道 `network`/`http`/`bad_json` 失败，或返回 0 条 |
-| 显式备用 | `exa_search(query, num_results)` | 想刻意换一路语义检索时 |
+| ① 首选 | `TAVILY_*` | 默认先走这套 |
+| ② 备选 | `SEARCH_*` | ① 缺配置 / `network` / `http` / `bad_json` 失败 / 返回 0 条 |
+| ③ 第二备选 | `EXA_*`（REST） | ①② 都不可用；`via: "exa"` |
+
+三种结果都由同一个 `web_search(query, preset)` 返回，靠 `via` 字段区分命中了哪一套
+（`tavily` / `search` / `exa`）；前级失败过时返回体带 `failed_channels`，
+逐条写着是哪一套、什么原因。
 
 搜索参数固定在服务端，模型只能传 `query` 和 `preset`。
 指令里保留三条硬约束：数字必须有正文原文出处、禁止引用镜像站与社媒、
@@ -176,21 +186,23 @@ $env:WEB_SEARCH_MCP_TRANSPORT="http"; python web_search_server.py  # 常驻 stre
 `WEB_SEARCH_MCP_PORT` 覆盖（旧的 `TAVILY_MCP_*` 名字仍兼容）；
 对端换成 `MCPServerStreamableHttp(params={"url": ...})` 接入。
 
-暴露两个工具：
+只暴露一个工具：
 
 ```python
-web_search(query: str, preset: str = "general")   # 主通道，失败自动切 Exa
-exa_search(query: str, num_results: int = 5)      # 显式走备用通道
+web_search(query: str, preset: str = "general")   # TAVILY → SEARCH → Exa 自动降级
 #   general     → 通用网页搜索
 #   box_office  → 票房/排片专用：锁定猫眼、电影界、艺恩等源，并开 include_raw_content
 ```
 
+> 上一版还有个独立的 `exa_search` 工具，已删除：模型能绕过前两级直接走 Exa，
+> 与「优先级」冲突；Exa 本来就在链路末端，删掉不损失任何能力。
+
 服务端固定参数：`topic=general`（物理禁止 news）、`search_depth=basic`、
 `include_answer=basic`、`max_results=5`、`chunks_per_source=1`。
 另外做四件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
-主通道失败自动切 Exa（`ENABLE_FALLBACK` 可关）、返回体保留 `response_time`
+逐级降级（`ENABLE_FALLBACK=False` 可关掉 Exa 那级）、返回体保留 `response_time`
 与 `usage.credits` 供计费行解析、失败时返回结构化错误 JSON
-（`{ok:false, stage, detail, status}`）而不是直接抛异常
+（`{ok:false, stage, detail, status, attempts}`）而不是直接抛异常
 ——SDK 会把工具异常吞成一句 `Error executing tool web_search`，且 stdio 子进程的
 stderr 不会进日志，只有把原因放进返回值，模型和日志才看得到。
 
@@ -235,9 +247,9 @@ grep '模型返回(output): null' log/agent_2026-12-09.log
 | `ModuleNotFoundError: mcp.server.fastmcp` | mcp 2.x 已改名，用 `from mcp.server import MCPServer` |
 | `An error occurred while running the tool.` / `Error executing tool web_search`（无细节） | SDK 吞掉了原始异常，且 stdio 子进程 stderr 不进日志；改成在工具内部 catch 并**返回**结构化错误 JSON |
 | `404 {"message":"no such endpoint"}` | `BASE_URL` 已含 `/search` 却又拼了一次，变成 `/search/search`；交给 `_endpoint()` 归一化 |
-| 返回 `{"stage":"both_failed"}` | 主通道和 Exa 都挂了；看里面的 `primary` / `exa` 两个子字段定位是哪边、什么状态码 |
-| 返回里带 `primary_error` 但 `ok:true` | 主通道失败，这份结果来自 Exa；来源不受域名白名单约束，数字要更严格核对 |
-| Exa 首次搜索卡住不返回 / 429 | 免 key 的免费额度用完；在 `.env` 填 `EXA_TOKEN`（`exa_search` 会自动带 `x-api-key`） |
+| 返回 `{"stage":"all_failed"}` | 三套通道全挂；看 `attempts` 数组，逐条写着是哪一套、什么状态码 |
+| 返回里带 `failed_channels` 但 `ok:true` | 前级通道挂了，这份结果来自后面某一级（看 `via`）；`via:"exa"` 时来源不受域名白名单约束，数字要更严格核对 |
+| Exa 首次搜索卡住不返回 / 429 | 免费额度用完；在 `.env` 填 `EXA_TOKEN`（服务端会自动带 `x-api-key`） |
 | `402 X402_PAYMENT_REQUIRED`（`api.exa.ai`） | 没带 `x-api-key` 或 key 无效；带 key 后实测返回 200 |
 | Exa 返回 `{"stage":"http","status":401}` | `EXA_TOKEN` 填错或过期，去 dashboard.exa.ai/api-keys 换一个 |
 | Exa 返回体积过大撑爆 context | 忘了 `contents.text.maxCharacters`；服务端截断后 3 条约 4KB |
