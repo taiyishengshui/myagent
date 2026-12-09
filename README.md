@@ -159,17 +159,22 @@ async with MCPServerStdio(name="web-search", params={...}) as web:
     agent = Agent(..., tools=[get_current_time], mcp_servers=[web])
 ```
 
-三套通道都在服务端，**逐级降级全由代码决定**，模型不需要判断：
+三套通道都在服务端，两种模式由 `SEARCH_MODE` 决定（默认 `all`），模型不需要判断：
 
-| 级别 | `.env` 前缀 | 触发条件 |
+| 模式 | 行为 | 代价 |
 |---|---|---|
-| ① 首选 | `TAVILY_*` | 默认先走这套 |
-| ② 备选 | `SEARCH_*` | ① 缺配置 / `network` / `http` / `bad_json` 失败 / 返回 0 条 |
-| ③ 第二备选 | `EXA_*`（REST） | ①② 都不可用；`via: "exa"` |
+| `all`（默认） | 三套**并发**全跑，结果合并去重，被多源同时命中的排前面 | 约 3 份查询成本；最坏延迟 ≈ 40s（比降级的 120s 更短） |
+| `fallback` | `TAVILY_*` → `SEARCH_*` → `EXA_*` 逐级降级，只返回第一套可用结果 | 1 份成本，只有一路视角 |
 
-三种结果都由同一个 `web_search(query, preset)` 返回，靠 `via` 字段区分命中了哪一套
-（`tavily` / `search` / `exa`）；前级失败过时返回体带 `failed_channels`，
-逐条写着是哪一套、什么原因。
+环境变量 `WEB_SEARCH_MODE=fallback` 可临时切换，不用改代码。
+
+合并规则：URL 归一化（去 `www.`、尾斜杠、utm_/from/spm/ref 等跟踪参数）后去重，
+组内保留正文最长的一份；排序按「被几个通道同时命中」降序，返回体每条带
+`hits`（哪几个通道给出）与 `hit_count`；最后按 10 条 / 14000 字符预算截断。
+
+`all` 模式返回体的 `via` 恒为 `merged`，实际参与的通道看 `channels` 与 `per_channel`；
+部分通道挂掉时带 `failed_channels`。`fallback` 模式的 `via` 则是
+`tavily` / `search` / `exa` 单值。
 
 分工是**调用约定归工具、输出约束归 agent**：
 
@@ -204,21 +209,23 @@ $env:WEB_SEARCH_MCP_TRANSPORT="http"; python web_search_server.py  # 常驻 stre
 只暴露一个工具：
 
 ```python
-web_search(query: str, preset: str = "general")   # TAVILY → SEARCH → Exa 自动降级
+web_search(query: str, preset: str = "general")   # 默认三套并发合并（SEARCH_MODE=all）
 #   general     → 通用网页搜索
 #   box_office  → 票房/排片专用：锁定猫眼、电影界、艺恩等源，并开 include_raw_content
 ```
 
-> 上一版还有个独立的 `exa_search` 工具，已删除：模型能绕过前两级直接走 Exa，
-> 与「优先级」冲突；Exa 本来就在链路末端，删掉不损失任何能力。
+> 上一版还有个独立的 `exa_search` 工具，已删除：模型能绕过别的通道直接走 Exa，
+> 与「通道优先级」冲突；Exa 本来就在链路里，删掉不损失任何能力。
 
 服务端固定参数：`topic=general`（物理禁止 news）、`search_depth=basic`、
 `include_answer=basic`、`max_results=5`、`chunks_per_source=1`。
-另外做五件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
-逐级降级（`ENABLE_FALLBACK=False` 可关掉 Exa 那级）、
+另外做六件事：正文截断（general 1200 / box_office 1800 / Exa 800 字符）、
+`all` 模式三套并发 + 合并去重（`_url_key()` 归一化 URL、`_merge()` 按命中通道数排序后
+按 10 条 / 14000 字符截断）、`fallback` 模式逐级降级（`ENABLE_FALLBACK=False` 可关掉 Exa 那级）、
 **噪音源过滤**（`_is_noise()` 按 `oid=` / `.cyou` / facebook / 微博 / 小红书 直接剔除，
 返回体带 `dropped_noise` 条数——这类链接模型根本看不到，就不存在「引用」的可能）、
-返回体保留 `response_time` 与 `usage.credits` 供计费行解析、
+返回体保留 `response_time` 与 `usage.credits` 供计费行解析（多通道时由 `_sum_usage()` 汇总，
+积分与美元分开累计）、
 失败时返回结构化错误 JSON（`{ok:false, stage, detail, status, attempts}`）而不是直接抛异常
 ——SDK 会把工具异常吞成一句 `Error executing tool web_search`，且 stdio 子进程的
 stderr 不会进日志，只有把原因放进返回值，模型和日志才看得到。

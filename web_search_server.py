@@ -12,11 +12,16 @@
     instructions 让模型判断，模型可能跳过前级、也可能失败后不切。
     放到服务端后，web_search 内部就能自己兜底——代码级 fallback，模型零决策。
 
-    ┌────────────┐  stdio/HTTP  ┌───────────────────┐  HTTPS  ┌──────────────────┐
-    │  agent 脚本 │ ───────────► │ web_search_server │ ───────► │ ①TAVILY 网关 首选 │
-    │            │   JSON-RPC   │  web_search       │ ───────► │ ②SEARCH 网关 备选 │
-    │            │              │  逐级降级 ────────┼──HTTPS─► │ ③Exa 第二备选     │
-    └────────────┘              └───────────────────┘         └──────────────────┘
+                      ┌─► ①TAVILY 网关 ─┐
+    agent ─JSON-RPC─► web_search_server ├─► 合并 / 去重 / 排序 / 截断 ─► 模型
+                      ├─► ②SEARCH 网关 ─┤
+                      └─► ③Exa REST    ─┘
+
+    两种模式（SEARCH_MODE，环境变量 WEB_SEARCH_MODE 可覆盖）
+    all（默认）  三套并发全跑，结果合并去重；被多个通道同时命中的条目排前面，
+                 返回体里 hits 标明是哪几个源认可它。最坏延迟 ≈ 单套超时（40s）。
+    fallback     按 TAVILY → SEARCH → Exa 逐级降级，只返回第一套可用结果；成本 1 份，
+                 但只有一路视角，且最坏要等 3 个超时（120s）。
 
 两种跑法（同一份代码，靠环境变量切换）
     1) stdio（默认）：由 agent 拉起子进程，随脚本生灭，不用常驻、不用管端口。
@@ -47,11 +52,13 @@
     https://host/tavily（不含）。_endpoint() 会归一化，两种都能用——别再手工拼
     /search，否则会得到 /search/search 和 404 no such endpoint。
 """
+import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 try:                                    # 标准环境
     import httpx
@@ -128,6 +135,120 @@ def _is_noise(url: str) -> bool:
     return any(host.endswith(suffix) for suffix in NOISE_HOST_SUFFIXES)
 
 
+# ── 检索模式 ──────────────────────────────────────────────────────────────
+#   all      三套并发全跑，结果合并去重后交给模型综合（默认；最坏延迟从 120s 降到 40s）
+#   fallback 逐级降级，前一级不可用才走下一级（省成本，但只有一路视角）
+# 可用环境变量 WEB_SEARCH_MODE 临时覆盖，不必改代码。
+SEARCH_MODE = (os.getenv("WEB_SEARCH_MODE") or "all").strip().lower()
+
+MERGE_MAX_RESULTS = 10        # 合并后最多返回几条
+MERGE_MAX_CHARS = 14000       # 合并后正文合计上限，防撑爆 context
+
+# URL 归一化时剔除的跟踪参数：同一条新闻带不同 utm_* 会被当成不同页面
+TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "from", "spm", "ref", "share_source", "share_medium", "srcid",
+}
+
+
+def _url_key(url: str) -> str:
+    """URL 归一化成去重 key——同一条内容的不同写法要落到同一个 key。
+
+        https://www.maoyan.com/news/1/?utm_source=xhs#top → maoyan.com/news/1
+        https://maoyan.com/news/1                         → maoyan.com/news/1
+    """
+    u = (url or "").strip().lower()
+    if not u:
+        return ""
+    p = urlparse(u)
+    host = p.hostname or ""
+    if host.startswith("www."):
+        host = host[4:]
+    path = (p.path or "/").rstrip("/") or "/"
+    query = sorted(
+        (k, v) for k, v in parse_qsl(p.query, keep_blank_values=False)
+        if k.lower() not in TRACKING_PARAMS
+    )
+    qs = "&".join(f"{k}={v}" for k, v in query)
+    return f"{host}{path}" + (f"?{qs}" if qs else "")
+
+
+def _merge(channels: list) -> dict:
+    """把多个通道的结果合并去重。channels: [(通道名, 成功返回体), ...]，顺序即优先级。
+
+    - 去重 key 用 _url_key
+    - 同一条被多个通道给出时留 content 最长的那份，并把各通道记进 hits
+    - hits 越长说明越多源这么说，排序就按 hit_count 降序，再按通道内原始排名升序
+    - 最后按条数与字符预算截断，防撑爆 context
+    """
+    buckets = {}
+    order = []
+    per_channel = {}
+
+    for channel, payload in channels:
+        items = payload.get("results") or []
+        per_channel[channel] = len(items)
+        for rank, item in enumerate(items):
+            key = _url_key(item.get("url"))
+            if not key:
+                continue
+            cur = buckets.get(key)
+            if cur is None:
+                buckets[key] = {"item": dict(item), "hits": [channel], "rank": rank}
+                order.append(key)
+                continue
+            if channel not in cur["hits"]:
+                cur["hits"].append(channel)
+            if len(item.get("content") or "") > len(cur["item"].get("content") or ""):
+                cur["item"] = dict(item)          # 正文更全的替换旧的
+            cur["rank"] = min(cur["rank"], rank)
+
+    merged = []
+    for key in order:
+        b = buckets[key]
+        merged.append({**b["item"], "hits": b["hits"], "hit_count": len(b["hits"]),
+                       "_rank": b["rank"]})
+    merged.sort(key=lambda x: (-x["hit_count"], x["_rank"]))
+
+    picked, total = [], 0
+    for item in merged:
+        content = item.get("content") or ""
+        if len(picked) >= MERGE_MAX_RESULTS:
+            break
+        if picked and total + len(content) > MERGE_MAX_CHARS:
+            break
+        total += len(content)
+        item.pop("_rank", None)
+        picked.append(item)
+
+    return {"results": picked, "per_channel": per_channel,
+            "merged_total": len(merged), "chars": total}
+
+
+def _sum_usage(channels: list) -> dict:
+    """汇总各通道计费：网关是积分、Exa 是美元，两种单位不能相加。"""
+    credits = 0
+    usd = 0.0
+    for _, payload in channels:
+        value = (payload.get("usage") or {}).get("credits")
+        if isinstance(value, (int, float)):
+            credits += value
+        elif isinstance(value, str) and value.endswith(" USD"):
+            try:
+                usd += float(value.split()[0])
+            except ValueError:
+                pass
+
+    usage = {}
+    if credits:
+        usage["credits"] = credits
+    elif usd:
+        usage["credits"] = f"{round(usd, 4)} USD"     # 只有 Exa 有结果时沿用原写法
+    if usd:
+        usage["usd"] = round(usd, 4)
+    return usage
+
+
 # ── ③ Exa 第二备选 ─────────────────────────────────────────────────────────
 # 正文必须在服务端截断：不截时 2 条结果就有 137600 字节（整页全文），必爆 context；
 # maxCharacters=800 实测 3 条结果约 4KB。下面还会再截一次兜底。
@@ -135,15 +256,15 @@ EXA_MAX_CHARS = 800
 EXA_NUM_RESULTS = 5
 EXA_TIMEOUT = 40.0
 
-# 前级全部不可用时是否继续往下一级降级。只想走单一通道就改成 False。
+# 前级全部不可用时是否继续往下一级降级（仅 fallback 模式有效）。只想走单通道就改成 False。
 ENABLE_FALLBACK = True
 
 _server = MCPServer(
     name="web-search",
     instructions=(
         "统一联网检索服务。搜索参数已锁定，只需传 query 与 preset；"
-        "通道顺序、返回字段（via / failed_channels / attempts）、噪音过滤规则"
-        "都写在 web_search 的工具描述里。"
+        "默认三套通道并发合并（SEARCH_MODE=all），返回字段（via / channels / hits / "
+        "failed_channels / attempts）与噪音过滤规则都写在 web_search 的工具描述里。"
     ),
 )
 
@@ -336,13 +457,85 @@ async def _exa(query: str, num_results: int = EXA_NUM_RESULTS) -> dict:
     return out
 
 
+# ── all 模式：三套并发 + 合并去重 ─────────────────────────────────────────
+async def _search_all(query: str, preset: str) -> dict:
+    """并发调三套通道，合并去重后返回。单通道失败不影响其它通道。"""
+    t0 = time.monotonic()
+    names = list(GATEWAY_CHAIN) + [EXA_ENV_PREFIX]
+    tasks = [_gateway(p, query, preset) for p in GATEWAY_CHAIN]
+    tasks.append(_exa(query, EXA_NUM_RESULTS))          # Exa 协议不同，参数单独给
+
+    raw = await asyncio.gather(*tasks, return_exceptions=True)
+
+    ok_channels = []
+    failures = []
+    for name, result in zip(names, raw):
+        channel = name.lower()
+        if isinstance(result, Exception):                # gather 里抛出来的兜底
+            failures.append({"channel": channel, "stage": "exception",
+                             "detail": f"{type(result).__name__}: {result}"[:300]})
+            _log(f"{channel} exception: {result}")
+            continue
+        if result.get("ok") and result.get("results"):
+            ok_channels.append((channel, result))
+            continue
+
+        reason = {"channel": channel}
+        if result.get("ok"):
+            reason.update({"stage": "empty", "detail": "该通道返回 0 条结果"})
+        else:
+            reason.update({k: result.get(k)
+                           for k in ("stage", "detail", "status") if result.get(k)})
+        failures.append(reason)
+        _log(f"{channel} unusable ({reason.get('stage')})")
+
+    if not ok_channels:                                  # 三套全挂
+        return _fail("all_failed", "三套检索通道均无可用结果", attempts=failures)
+
+    merged = _merge(ok_channels)
+    if not merged["results"]:                            # 有结果但全被去重/过滤掉了
+        return _fail("all_failed", "三套通道的结果全部被去重或噪音过滤", attempts=failures)
+
+    answer, answer_from = None, None
+    for channel, payload in ok_channels:                 # 取优先级最高的非空 answer
+        if payload.get("answer"):
+            answer, answer_from = payload["answer"], channel
+            break
+
+    out = {
+        "ok": True,
+        "via": "merged",
+        "mode": "all",
+        "channels": [c for c, _ in ok_channels],
+        "query": query,
+        "answer": answer,
+        "results": merged["results"],
+        "per_channel": merged["per_channel"],
+        "merged_total": merged["merged_total"],
+        "dropped_noise": sum(int(p.get("dropped_noise") or 0) for _, p in ok_channels),
+        "response_time": round(time.monotonic() - t0, 2),   # 并发总耗时，计费行也读这个
+        "usage": _sum_usage(ok_channels),
+    }
+    if answer_from:
+        out["answer_from"] = answer_from
+    if failures:                                          # 部分通道挂了也要说清楚
+        out["failed_channels"] = failures
+
+    _log(f"all ok channels={out['channels']} kept={len(merged['results'])}/"
+         f"{merged['merged_total']} chars={merged['chars']}")
+    return out
+
+
 # ── 对外工具 ──────────────────────────────────────────────────────────────
 @_server.tool()
 async def web_search(query: str, preset: str = "general") -> str:
     """联网搜索网页并返回正文摘要。搜索参数已由服务端固定，只能传 query 与 preset。
 
-    三套通道由服务端按 TAVILY → SEARCH → Exa 逐级降级，某一级失败或返回 0 条会自动
-    走下一级。调用方不需要自己切换通道，也不需要指定 topic / 域名 / 条数。
+    服务端有两种模式（`SEARCH_MODE`，默认 all）：
+    - all：三套通道**并发全跑**，结果合并去重后一起返回——多个通道同时给出的条目
+      排在最前，`hits` 字段告诉你这条被哪几个源认可；
+    - fallback：按 TAVILY → SEARCH → Exa 逐级降级，只返回第一套可用的结果。
+    两种模式调用方都不需要自己切换通道，也不需要指定 topic / 域名 / 条数。
 
     Args:
         query: 要查的内容，写清主体 + 时间，例如「今日电影票房 排行榜」。
@@ -356,25 +549,35 @@ async def web_search(query: str, preset: str = "general") -> str:
         - ok / stage / detail：成功为 true；失败为 false，stage 取
           config / network / http / bad_json / empty / all_failed / preset 之一，
           detail 是原始错误文本（有状态码时另带 status 与 endpoint）。
-        - via：命中的通道——tavily（首选）/ search（备选）/ exa（第二备选）。
-          只要不是 tavily，就说明前级不可用，原因见 failed_channels。
-        - failed_channels：仅在前级失败过时出现，逐条 {channel, stage, detail, status}。
-        - attempts：仅 stage=all_failed 时出现，三套通道各自的失败原因。
-        - results：已剔除噪音源（oid= / .cyou 镜像 / facebook / 微博 / 小红书）后的
-          [{title, url, content}]，content 为截断后的正文摘要。exa 通道另带 published。
-        - dropped_noise：被剔除的噪音条数。
-        - answer：网关提炼的结论，**不是数据源**；其中的金额、数字必须回 results.content 核对。
+        - via / mode：all 模式 via 恒为 "merged"、mode 为 "all"；fallback 模式 via 为
+          tavily / search / exa、mode 为 "fallback"。
+        - channels / per_channel：all 模式下实际参与合并的通道，及各通道原始条数。
+        - results：去重后的 [{title, url, content, hits, hit_count}]（exa 条另带 published）。
+          hits 为同时给出该 URL 的通道名列表，hit_count 越大越可信——服务端已按它排序，
+          越靠前的条目被越多源认可。content 为截断后的正文摘要。
+        - merged_total：去重后的总条数（可能大于 results 长度，因为有条数与字符预算）。
+        - dropped_noise：被剔除的噪音条数（oid= / .cyou 镜像 / facebook / 微博 / 小红书）。
+        - answer / answer_from：网关提炼的结论（**不是数据源**）及来自哪个通道；
+          其中的金额、数字必须回 results.content 核对。
+        - failed_channels：部分通道失败时出现，逐条 {channel, stage, detail, status}。
+        - attempts：仅 stage=all_failed 时出现，各通道的失败原因。
         - usage.credits：网关积分；Exa 通道为 "x USD" 形式的美元金额。
 
     调用方需自行遵守（工具无法代为保证）：
         数字必须能在 results.content 里找到原文；回答末尾列 results 中原样出现过的 url，
-        不得自行拼接或改写域名；查不到就如实说没查到，禁止用记忆或推算补齐。
+        不得自行拼接或改写域名；多个来源对同一指标给出不同数值时，列出差异并注明各自
+        来源，**不取平均、不择一**；查不到就如实说没查到，禁止用记忆或推算补齐。
     """
     # 参数错不是通道故障，直接返回，别浪费后面几级的调用
     if preset not in PRESETS:
         return json.dumps(_fail("preset", f"未知 preset: {preset!r}，可选 {list(PRESETS)}"),
                           ensure_ascii=False, indent=1)
 
+    # ── all：三套并发，合并去重后一起交给模型 ──
+    if SEARCH_MODE == "all":
+        return json.dumps(await _search_all(query, preset), ensure_ascii=False, indent=1)
+
+    # ── fallback：逐级降级，前一级不可用才走下一级 ──
     failures = []
 
     # ①② Tavily 协议网关：前一级不可用才走下一级

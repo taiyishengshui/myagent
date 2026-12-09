@@ -6,15 +6,14 @@
     python ex_2.py                    # 用 prompt.txt（若存在）或内置默认问题
     python ex_2.py "今天电影票房"      # 直接把问题当参数传（中文在 cmd 里可能乱码）
 
-    ┌───────────┐  stdio(JSON-RPC)  ┌────────────────────┐  HTTPS  ┌──────────────────┐
-    │  ex_2.py  │ ────────────────► │ web_search_server  │ ──────► │ ①TAVILY 网关 首选 │
-    │  Agent    │                   │  参数锁定 / 截断    │ ──────► │ ②SEARCH 网关 备选 │
-    │           │                   │  逐级降级 ─────────┼──HTTPS─► │ ③Exa 第二备选     │
-    └───────────┘                   └────────────────────┘         └──────────────────┘
+    ┌───────────┐  stdio(JSON-RPC)  ┌────────────────────┐  ┌─并发─► ①TAVILY 网关
+    │  ex_2.py  │ ────────────────► │ web_search_server  │ ─┼─并发─► ②SEARCH 网关
+    │  Agent    │                   │ 合并 / 去重 / 截断  │  └─并发─► ③Exa REST
+    └───────────┘                   └────────────────────┘
 
 三套检索通道都在服务端，本文件不再持有任何检索配置：
-换了脚本、换了模型，都只需要连这个服务，降级链照样在。
-via 字段标明结果来自哪一套（tavily / search / exa）。
+换了脚本、换了模型，都只需要连这个服务。
+默认三套并发合并（SEARCH_MODE=all），via 为 "merged"，每条结果带 hits 标明是哪些通道给出的。
 
     想改成常驻 HTTP 服务：给 web_search_server.py 设 WEB_SEARCH_MCP_TRANSPORT=http
     单独起，本文件把 MCPServerStdio 换成 MCPServerStreamableHttp(params={"url": ".../mcp"})。
@@ -49,7 +48,8 @@ INSTRUCTIONS = (
     "【三条原则】\n"
     "1. 溯源：任何数字、金额、比例、日期、名单，以及加了引号的原文表述，"
     "都必须能在 results 的 content 里找到对应文字；answer 是二手摘要，同样要回正文核对。"
-    "正文没有就如实说没查到，禁止用记忆、常识或推算补齐。\n"
+    "正文没有就如实说没查到，禁止用记忆、常识或推算补齐。"
+    "多个来源对同一指标给出不同数值时，列出差异并注明各自来源，不取平均、不择一。\n"
     "2. 可查：回答末尾列【来源】，逐条粘贴 results 里原样出现过的 url，"
     "不拼接、不改写、不猜测；没有来源就不给结论。\n"
     "3. 诚实：工具返回 ok:false 或结果明显不相关时，把 stage 与 detail 如实说明，"
@@ -57,7 +57,7 @@ INSTRUCTIONS = (
 )
 
 # 不带参数跑时用的问题；也可把问题写进同目录 prompt.txt（UTF-8，优先于本默认值）
-DEFAULT_PROMPT = "今天电影票房"
+DEFAULT_PROMPT = "推动房地产发展新模式基础制度平稳落地，努力稳住房地产市场 是什么意思"
 
 
 @function_tool
