@@ -27,6 +27,9 @@
    相对「运行脚本时的工作目录」；log/ 目录不存在会自动创建。想放别处传 log_path 绝对路径，
    或先 cd 到目标目录再跑。文件以追加模式(a)打开，同一天多次运行不覆盖、累积记录。
 
+⏱ 时间戳：每条日志的首行前自动加 [YYYY-MM-DD HH:MM:SS]（控制台与文件一致），
+   方便按时间检索；一条日志内的多行详情（如 indent JSON）不重复打戳，归属其首行时刻。
+
 🔒 安全：本模块会原样记录模型输入/输出与工具参数，里面可能是明文 API key 或敏感数据。
     日志文件仅限本地调试，已加入 .gitignore（整个 log/ 目录与 *.log 都忽略）禁止上传；
     上线前关闭：enable_trace_log(to_file=False) 或干脆不调用本模块。
@@ -40,7 +43,7 @@ os.environ["OPENAI_AGENTS_DONT_LOG_MODEL_DATA"] = "0"
 os.environ["OPENAI_AGENTS_DONT_LOG_TOOL_DATA"] = "0"
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from agents import TracingProcessor, set_trace_processors
@@ -55,7 +58,17 @@ class PrintProcessor(TracingProcessor):
         self._fp = open(log_path, "a", encoding="utf-8") if log_path else None
 
     def _out(self, text=""):
-        """既打印到控制台，又写进日志文件（若有）。"""
+        """既打印到控制台，又写进日志文件（若有）；每条日志首行前加时间戳，便于按时间检索。"""
+        stamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S] ")
+        stamped = []
+        tagged = False
+        for line in (text or "").split("\n"):
+            # 只给本条日志的第一个非空行打戳；多行详情（如 indent JSON）归属该戳，不重复打
+            if not tagged and line:
+                line = stamp + line
+                tagged = True
+            stamped.append(line)
+        text = "\n".join(stamped)
         print(text)
         if self._fp:
             self._fp.write(text + "\n")
